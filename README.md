@@ -34,3 +34,9 @@ The UI is at http://127.0.0.1:5001. Notebooks and scripts read the tracking URI 
 ```bash
 export MLFLOW_TRACKING_URI=http://127.0.0.1:5001
 ```
+
+Run the notebooks in order. To run the exploratory data analysis from the command line:
+
+```bash
+uv run jupyter nbconvert --to notebook --execute --inplace notebooks/01_eda.ipynb
+```

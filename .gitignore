@@ -18,6 +18,7 @@ data/
 mlflow.db
 mlartifacts/
 mlruns/
+references/
 
 # Tool caches and outputs
 .ipynb_checkpoints
