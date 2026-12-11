@@ -27,8 +27,9 @@ dev = [
     "ipykernel>=7.4.0",
     "nbconvert>=7.17.2",
     "nbstripout>=0.9.2",
+    "pre-commit>=4.7.0",
     "pytest>=9.2.0",
-    "ruff>=0.17.6",
+    "ruff>=0.17.7",
 ]
 
 [tool.ruff]
