@@ -2,7 +2,8 @@
 
 import pandas as pd
 
-DAYS_EMPLOYED_CODE = 365243
+# Placeholder found in some day columns.
+DAYS_CODE = 365243
 UNKNOWN_VALUES = {
     "CODE_GENDER": "XNA",
     "ORGANIZATION_TYPE": "XNA",
@@ -158,6 +159,87 @@ BUREAU_AGGREGATIONS = {
 }
 
 
+PREVIOUS_CODED_DAYS = ("DAYS_LAST_DUE_1ST_VERSION", "DAYS_LAST_DUE", "DAYS_TERMINATION")
+PREVIOUS_DOWN_PAYMENT_COLUMNS = ("AMT_DOWN_PAYMENT", "RATE_DOWN_PAYMENT")
+# Output label, then the group of each value. Values not listed go to OTHER.
+PREVIOUS_CATEGORIES = {
+    "NAME_CONTRACT_STATUS": (
+        "STATUS",
+        {
+            "Approved": "APPROVED",
+            "Canceled": "CANCELED",
+            "Refused": "REFUSED",
+            "Unused offer": "UNUSED_OFFER",
+        },
+    ),
+    "NAME_CONTRACT_TYPE": (
+        "TYPE",
+        {"Cash loans": "CASH", "Consumer loans": "CONSUMER", "Revolving loans": "REVOLVING"},
+    ),
+    "NAME_YIELD_GROUP": (
+        "YIELD",
+        {
+            "low_action": "LOW_ACTION",
+            "low_normal": "LOW_NORMAL",
+            "middle": "MIDDLE",
+            "high": "HIGH",
+            "XNA": "XNA",
+        },
+    ),
+    "NAME_PRODUCT_TYPE": ("PRODUCT", {"x-sell": "X_SELL", "walk-in": "WALK_IN", "XNA": "XNA"}),
+    "NAME_CLIENT_TYPE": (
+        "CLIENT",
+        {"New": "NEW", "Repeater": "REPEATER", "Refreshed": "REFRESHED"},
+    ),
+    # XAP means the application was not refused, so it gets no share column.
+    "CODE_REJECT_REASON": (
+        "REJECT",
+        {
+            "HC": "HC",
+            "LIMIT": "LIMIT",
+            "SCO": "SCO",
+            "SCOFR": "SCO",
+            "CLIENT": "CLIENT",
+            "XAP": None,
+        },
+    ),
+    "CHANNEL_TYPE": (
+        "CHANNEL",
+        {
+            "Credit and cash offices": "CREDIT_AND_CASH_OFFICES",
+            "Country-wide": "COUNTRY_WIDE",
+            "Stone": "STONE",
+            "Regional / Local": "REGIONAL_LOCAL",
+        },
+    ),
+}
+PREVIOUS_COLUMNS = (
+    "SK_ID_CURR",
+    "AMT_ANNUITY",
+    "AMT_APPLICATION",
+    "AMT_CREDIT",
+    *PREVIOUS_DOWN_PAYMENT_COLUMNS,
+    "DAYS_DECISION",
+    "CNT_PAYMENT",
+    *PREVIOUS_CODED_DAYS,
+    *PREVIOUS_CATEGORIES,
+)
+PREVIOUS_AGGREGATIONS = {
+    **{
+        column: ("min", "max", "mean")
+        for column in (
+            "AMT_ANNUITY",
+            "AMT_APPLICATION",
+            "AMT_CREDIT",
+            *PREVIOUS_DOWN_PAYMENT_COLUMNS,
+            "DAYS_DECISION",
+            "ASKED_TO_GRANTED",
+        )
+    },
+    "CNT_PAYMENT": ("mean", "sum"),
+}
+
+
 def safe_ratio(numerator: pd.Series, denominator: pd.Series) -> pd.Series:
     """Divide two series, giving a missing value for a zero or missing denominator."""
     return (numerator / denominator.where(denominator != 0)).astype("float32")
@@ -177,7 +259,7 @@ def application_features(application: pd.DataFrame) -> pd.DataFrame:
             values = values.cat.remove_categories([unknown])
         df[column] = values
 
-    anomaly = df["DAYS_EMPLOYED"] == DAYS_EMPLOYED_CODE
+    anomaly = df["DAYS_EMPLOYED"] == DAYS_CODE
     df["DAYS_EMPLOYED"] = df["DAYS_EMPLOYED"].astype("float32").mask(anomaly)
 
     credit_term = safe_ratio(df["AMT_CREDIT"], df["AMT_ANNUITY"])
@@ -231,10 +313,16 @@ def bureau_balance_features(balance: pd.DataFrame) -> pd.DataFrame:
     )
 
 
-def _aggregate_credits(credits: pd.DataFrame, prefix: str, clients: pd.Index) -> pd.DataFrame:
-    grouped = credits.groupby("SK_ID_CURR")
-    features = {f"{prefix}CREDIT_COUNT": grouped.size()}
-    for column, statistics in BUREAU_AGGREGATIONS.items():
+def _aggregate_rows(
+    rows: pd.DataFrame,
+    prefix: str,
+    count_name: str,
+    aggregations: dict[str, tuple[str, ...]],
+    clients: pd.Index,
+) -> pd.DataFrame:
+    grouped = rows.groupby("SK_ID_CURR")
+    features = {count_name: grouped.size()}
+    for column, statistics in aggregations.items():
         for statistic in statistics:
             # A sum over only missing values must stay missing, not become 0.
             values = (
@@ -245,8 +333,7 @@ def _aggregate_credits(credits: pd.DataFrame, prefix: str, clients: pd.Index) ->
             name = f"{prefix}{column.removeprefix('BUREAU_')}_{statistic.upper()}"
             features[name] = values.astype("float32")
     result = pd.DataFrame(features, index=clients)
-    count = f"{prefix}CREDIT_COUNT"
-    result[count] = result[count].fillna(0).astype("int16")
+    result[count_name] = result[count_name].fillna(0).astype("int16")
     return result
 
 
@@ -264,7 +351,7 @@ def bureau_features(bureau: pd.DataFrame, balance: pd.DataFrame) -> pd.DataFrame
     active = credits[credits["CREDIT_ACTIVE"] == "Active"]
     closed = credits[credits["CREDIT_ACTIVE"] == "Closed"]
     splits = [
-        _aggregate_credits(subset, prefix, clients)
+        _aggregate_rows(subset, prefix, f"{prefix}CREDIT_COUNT", BUREAU_AGGREGATIONS, clients)
         for subset, prefix in [
             (credits, "BUREAU_"),
             (active, "BUREAU_ACTIVE_"),
@@ -296,3 +383,55 @@ def bureau_features(bureau: pd.DataFrame, balance: pd.DataFrame) -> pd.DataFrame
         ),
     }
     return pd.concat([pd.DataFrame(others, index=clients), *splits], axis=1)
+
+
+def previous_application_features(previous: pd.DataFrame) -> pd.DataFrame:
+    """Aggregate per client; a zero amount means none asked or granted, mostly canceled/refused."""
+    rows = previous[list(PREVIOUS_COLUMNS)].copy()
+    for column in PREVIOUS_CODED_DAYS:
+        rows[column] = rows[column].astype("float32")
+    last_due_code = (rows["DAYS_LAST_DUE"] == DAYS_CODE).where(rows["DAYS_LAST_DUE"].notna())
+    for column in PREVIOUS_CODED_DAYS:
+        rows[column] = rows[column].mask(rows[column] == DAYS_CODE)
+    for column in PREVIOUS_DOWN_PAYMENT_COLUMNS:
+        rows[column] = rows[column].clip(lower=0)
+    # Most zeros are canceled or refused cash loans, and would pull the minimum and mean down.
+    for column in ("AMT_APPLICATION", "AMT_CREDIT"):
+        rows[column] = rows[column].where(rows[column] != 0)
+    rows["ASKED_TO_GRANTED"] = safe_ratio(rows["AMT_APPLICATION"], rows["AMT_CREDIT"])
+
+    clients = pd.Index(rows["SK_ID_CURR"].unique(), name="SK_ID_CURR").sort_values()
+    approved = rows[rows["NAME_CONTRACT_STATUS"] == "Approved"]
+    refused = rows[rows["NAME_CONTRACT_STATUS"] == "Refused"]
+    splits = [
+        _aggregate_rows(subset, prefix, count_name, PREVIOUS_AGGREGATIONS, clients)
+        for subset, prefix, count_name in [
+            (rows, "PREV_", "PREV_APPLICATION_COUNT"),
+            (approved, "PREV_APPROVED_", "PREV_APPROVED_COUNT"),
+            (refused, "PREV_REFUSED_", "PREV_REFUSED_COUNT"),
+        ]
+    ]
+
+    flags = {}
+    for column, (label, groups) in PREVIOUS_CATEGORIES.items():
+        values = rows[column].astype(object)
+        kind = values.map(groups).where(values.isin(groups), "OTHER")
+        for group in dict.fromkeys([*groups.values(), "OTHER"]):
+            if group is not None:
+                flags[f"PREV_{label}_{group}_SHARE"] = kind == group
+    shares = pd.DataFrame(flags).groupby(rows["SK_ID_CURR"]).mean().astype("float32")
+
+    by_client = approved.groupby("SK_ID_CURR")
+    others = {
+        "PREV_HAS_HISTORY": pd.Series(1, index=clients, dtype="int8"),
+        "PREV_APPROVED_AMT_CREDIT_SUM": by_client["AMT_CREDIT"].sum(min_count=1),
+        "PREV_APPROVED_DAYS_LAST_DUE_1ST_VERSION_MAX": by_client["DAYS_LAST_DUE_1ST_VERSION"].max(),
+        "PREV_APPROVED_DAYS_TERMINATION_MAX": by_client["DAYS_TERMINATION"].max(),
+        "PREV_APPROVED_DAYS_LAST_DUE_CODE_SHARE": (
+            last_due_code.loc[approved.index]
+            .astype("float32")
+            .groupby(approved["SK_ID_CURR"])
+            .mean()
+        ),
+    }
+    return pd.concat([pd.DataFrame(others, index=clients), shares, *splits], axis=1)

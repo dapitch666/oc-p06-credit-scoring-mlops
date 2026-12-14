@@ -10,10 +10,12 @@ from oc_p06_credit_scoring_mlops.features import (
     BUREAU_REQUEST_COLUMNS,
     DOCUMENT_COLUMNS,
     HOUSING_COLUMNS,
+    PREVIOUS_COLUMNS,
     SCORE_COLUMNS,
     application_features,
     bureau_balance_features,
     bureau_features,
+    previous_application_features,
     safe_ratio,
 )
 
@@ -333,3 +335,142 @@ def test_bureau_one_row_per_client_and_inputs_untouched(no_balance: pd.DataFrame
     assert (result["BUREAU_HAS_HISTORY"] == 1).all()
     assert not np.isinf(result.to_numpy(dtype="float64")).any()
     pd.testing.assert_frame_equal(bureau, before)
+
+
+def make_previous(*applications: dict) -> pd.DataFrame:
+    """Build past applications from defaults and the values given for each one."""
+    defaults = {column: 1.0 for column in PREVIOUS_COLUMNS} | {
+        "SK_ID_CURR": 100,
+        "NAME_CONTRACT_STATUS": "Approved",
+        "NAME_CONTRACT_TYPE": "Cash loans",
+        "NAME_YIELD_GROUP": "middle",
+        "NAME_PRODUCT_TYPE": "x-sell",
+        "NAME_CLIENT_TYPE": "New",
+        "CODE_REJECT_REASON": "XAP",
+        "CHANNEL_TYPE": "Stone",
+    }
+    df = pd.DataFrame([defaults | application for application in applications])
+    text = df.select_dtypes(["object", "string"]).columns
+    return df.astype(dict.fromkeys(text, "category"))
+
+
+def test_previous_date_code_becomes_missing_and_is_counted() -> None:
+    columns = ["DAYS_LAST_DUE_1ST_VERSION", "DAYS_LAST_DUE", "DAYS_TERMINATION"]
+    previous = make_previous(
+        dict.fromkeys(columns, 365243),
+        dict.fromkeys(columns, -30),
+        dict.fromkeys(columns, np.nan),
+        {"SK_ID_CURR": 200} | dict.fromkeys(columns, 365243),
+    )
+    result = previous_application_features(previous)
+    assert result.loc[100, "PREV_APPROVED_DAYS_LAST_DUE_1ST_VERSION_MAX"] == -30
+    assert result.loc[100, "PREV_APPROVED_DAYS_TERMINATION_MAX"] == -30
+    # The application without a date is left out of the share.
+    assert result.loc[100, "PREV_APPROVED_DAYS_LAST_DUE_CODE_SHARE"] == 0.5
+    assert np.isnan(result.loc[200, "PREV_APPROVED_DAYS_TERMINATION_MAX"])
+    assert result.loc[200, "PREV_APPROVED_DAYS_LAST_DUE_CODE_SHARE"] == 1
+
+
+def test_negative_down_payments_become_zero() -> None:
+    previous = make_previous({"AMT_DOWN_PAYMENT": -0.9, "RATE_DOWN_PAYMENT": -0.00001})
+    client = previous_application_features(previous).loc[100]
+    assert client["PREV_AMT_DOWN_PAYMENT_MIN"] == 0
+    assert client["PREV_RATE_DOWN_PAYMENT_MIN"] == 0
+
+
+def test_zero_amount_asked_becomes_missing() -> None:
+    previous = make_previous(
+        {"AMT_APPLICATION": 0.0, "AMT_CREDIT": 100.0},
+        {"AMT_APPLICATION": 80.0, "AMT_CREDIT": 100.0},
+        {"SK_ID_CURR": 200, "AMT_APPLICATION": 0.0},
+    )
+    result = previous_application_features(previous)
+    assert result.loc[100, "PREV_AMT_APPLICATION_MIN"] == 80
+    assert result.loc[100, "PREV_ASKED_TO_GRANTED_MEAN"] == pytest.approx(0.8)
+    assert np.isnan(result.loc[200, "PREV_AMT_APPLICATION_MEAN"])
+    assert np.isnan(result.loc[200, "PREV_ASKED_TO_GRANTED_MEAN"])
+
+
+def test_zero_amount_granted_is_ignored_by_the_aggregates() -> None:
+    previous = make_previous(
+        {"NAME_CONTRACT_STATUS": "Canceled", "AMT_CREDIT": 0.0},
+        {"AMT_CREDIT": 100.0},
+    )
+    client = previous_application_features(previous).loc[100]
+    assert client["PREV_AMT_CREDIT_MIN"] == 100
+    assert client["PREV_AMT_CREDIT_MEAN"] == 100
+    assert client["PREV_APPLICATION_COUNT"] == 2
+
+
+def test_asked_to_granted_is_safe_on_zero_and_missing_amounts() -> None:
+    previous = make_previous(
+        {"AMT_APPLICATION": 50.0, "AMT_CREDIT": 0.0},
+        {"AMT_APPLICATION": 50.0, "AMT_CREDIT": np.nan},
+    )
+    result = previous_application_features(previous)
+    assert np.isnan(result.loc[100, "PREV_ASKED_TO_GRANTED_MAX"])
+    assert not np.isinf(result.to_numpy(dtype="float64")).any()
+
+
+def test_approved_and_refused_splits() -> None:
+    previous = make_previous(
+        {"NAME_CONTRACT_STATUS": "Approved", "AMT_CREDIT": 10.0},
+        {"NAME_CONTRACT_STATUS": "Approved", "AMT_CREDIT": 30.0},
+        {"NAME_CONTRACT_STATUS": "Refused", "AMT_CREDIT": 80.0},
+        {"NAME_CONTRACT_STATUS": "Canceled", "AMT_CREDIT": 160.0},
+    )
+    client = previous_application_features(previous).loc[100]
+    assert client["PREV_APPLICATION_COUNT"] == 4
+    assert client["PREV_APPROVED_COUNT"] == 2
+    assert client["PREV_REFUSED_COUNT"] == 1
+    assert client["PREV_AMT_CREDIT_MEAN"] == 70
+    assert client["PREV_APPROVED_AMT_CREDIT_MEAN"] == 20
+    assert client["PREV_APPROVED_AMT_CREDIT_SUM"] == 40
+    assert client["PREV_REFUSED_AMT_CREDIT_MEAN"] == 80
+    assert client["PREV_STATUS_APPROVED_SHARE"] == 0.5
+
+
+def test_previous_columns_are_fixed_without_rows_in_a_category() -> None:
+    result = previous_application_features(make_previous({"NAME_CONTRACT_STATUS": "Canceled"}))
+    assert result.shape == (1, 110)
+    assert result.columns.is_unique
+    assert result.loc[100, "PREV_TYPE_REVOLVING_SHARE"] == 0
+    assert result.loc[100, "PREV_APPROVED_COUNT"] == 0
+    assert result.loc[100, "PREV_REFUSED_COUNT"] == 0
+    assert np.isnan(result.loc[100, "PREV_REFUSED_AMT_CREDIT_MEAN"])
+    dropped = ("RATE_INTEREST", "LAST_APPL", "GOODS_PRICE", "HOUR_APPR", "XAP")
+    assert not [column for column in result if any(name in column for name in dropped)]
+
+
+def test_previous_unseen_xna_and_xap_categories() -> None:
+    previous = make_previous(
+        {"NAME_CONTRACT_TYPE": "XNA", "NAME_YIELD_GROUP": "XNA", "CODE_REJECT_REASON": "SCOFR"},
+        {"NAME_CONTRACT_TYPE": "Leasing", "CODE_REJECT_REASON": "XAP"},
+    )
+    client = previous_application_features(previous).loc[100]
+    assert client["PREV_TYPE_OTHER_SHARE"] == 1
+    assert client["PREV_YIELD_XNA_SHARE"] == 0.5
+    assert client["PREV_REJECT_SCO_SHARE"] == 0.5
+    assert client["PREV_REJECT_OTHER_SHARE"] == 0
+
+
+def test_previous_sum_of_only_missing_values_stays_missing() -> None:
+    previous = make_previous({"CNT_PAYMENT": np.nan}, {"CNT_PAYMENT": np.nan})
+    client = previous_application_features(previous).loc[100]
+    assert np.isnan(client["PREV_CNT_PAYMENT_SUM"])
+    assert np.isnan(client["PREV_APPROVED_CNT_PAYMENT_SUM"])
+
+
+def test_previous_one_row_per_client_and_input_untouched() -> None:
+    previous = make_previous(
+        {"SK_ID_CURR": 300, "AMT_APPLICATION": 0.0, "DAYS_LAST_DUE": 365243},
+        {"AMT_DOWN_PAYMENT": -1.0},
+        {"SK_ID_CURR": 300},
+    )
+    before = previous.copy()
+    result = previous_application_features(previous)
+    assert result.index.name == "SK_ID_CURR"
+    # A client without a past application, such as 200, has no row.
+    assert result.index.tolist() == [100, 300]
+    assert (result["PREV_HAS_HISTORY"] == 1).all()
+    pd.testing.assert_frame_equal(previous, before)
