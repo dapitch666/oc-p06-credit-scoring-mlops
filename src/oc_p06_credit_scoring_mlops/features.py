@@ -250,12 +250,65 @@ POS_CASH_COLUMNS = (
     "SK_DPD",
     "SK_DPD_DEF",
 )
-POS_CASH_AGGREGATIONS = {"DPD": ("max", "mean"), "DPD_WITH_TOLERANCE": ("max", "mean")}
-# The other statuses each cover less than 0.1% of rows.
-POS_CASH_STATUSES = {"Active": "ACTIVE", "Completed": "COMPLETED", "Signed": "SIGNED"}
+DPD_AGGREGATIONS = {"DPD": ("max", "mean"), "DPD_WITH_TOLERANCE": ("max", "mean")}
+# In both monthly tables, the other statuses each cover less than 0.1% of rows.
+MONTHLY_STATUSES = {"Active": "ACTIVE", "Completed": "COMPLETED", "Signed": "SIGNED"}
 RECENT_MONTHS = 12
+RECENT_DAYS = 365
+RECENT_USE_MONTHS = 3
 # Many running loans were last reported two months before the application, few earlier.
 OPEN_LOAN_FIRST_MONTH = -2
+
+
+INSTALLMENT_KEY = (
+    "SK_ID_CURR",
+    "SK_ID_PREV",
+    "NUM_INSTALMENT_VERSION",
+    "NUM_INSTALMENT_NUMBER",
+)
+INSTALLMENT_COLUMNS = (
+    *INSTALLMENT_KEY,
+    "DAYS_INSTALMENT",
+    "DAYS_ENTRY_PAYMENT",
+    "AMT_INSTALMENT",
+    "AMT_PAYMENT",
+)
+INSTALLMENT_AGGREGATIONS = {
+    "DAYS_LATE": ("max", "mean", "sum"),
+    "DAYS_EARLY": ("max", "mean", "sum"),
+    "PAID_SHARE": ("min", "max", "mean"),
+    "SHORTFALL": ("max", "mean", "sum"),
+    "AMT_DUE": ("max", "mean", "sum"),
+    "AMT_PAID": ("min", "max", "mean", "sum"),
+    "PAYMENT_DAY": ("max", "mean"),
+}
+CREDIT_CARD_NAMES = {
+    "AMT_BALANCE": "BALANCE",
+    "AMT_CREDIT_LIMIT_ACTUAL": "CREDIT_LIMIT",
+    "AMT_INST_MIN_REGULARITY": "MIN_INSTALMENT",
+    "AMT_DRAWINGS_CURRENT": "DRAWINGS",
+    "AMT_DRAWINGS_ATM_CURRENT": "CASH_DRAWINGS",
+    "CNT_DRAWINGS_CURRENT": "DRAWING_COUNT",
+    "AMT_PAYMENT_TOTAL_CURRENT": "PAYMENT",
+    "SK_DPD": "DPD",
+    "SK_DPD_DEF": "DPD_WITH_TOLERANCE",
+}
+CREDIT_CARD_COLUMNS = (
+    "SK_ID_PREV",
+    "SK_ID_CURR",
+    "MONTHS_BALANCE",
+    "NAME_CONTRACT_STATUS",
+    *CREDIT_CARD_NAMES,
+)
+CREDIT_CARD_AGGREGATIONS = {
+    **{column: ("mean", "max") for column in ("BALANCE", "CREDIT_LIMIT", "MIN_INSTALMENT")},
+    **{
+        column: ("mean", "max", "sum")
+        for column in ("DRAWINGS", "CASH_DRAWINGS", "DRAWING_COUNT", "PAYMENT")
+    },
+    "CREDIT_USE": ("mean", "max"),
+    **DPD_AGGREGATIONS,
+}
 
 
 def safe_ratio(numerator: pd.Series, denominator: pd.Series) -> pd.Series:
@@ -455,29 +508,51 @@ def previous_application_features(previous: pd.DataFrame) -> pd.DataFrame:
     return pd.concat([pd.DataFrame(others, index=clients), shares, *splits], axis=1)
 
 
+def _status_shares(status: pd.Series, prefix: str) -> dict[str, pd.Series]:
+    flags = {
+        f"{prefix}STATUS_{label}_SHARE": status == value
+        for value, label in MONTHLY_STATUSES.items()
+    }
+    return flags | {f"{prefix}STATUS_OTHER_SHARE": ~status.isin(MONTHLY_STATUSES)}
+
+
+def _monthly_lateness(rows: pd.DataFrame, prefix: str) -> dict[str, pd.Series]:
+    client = rows["SK_ID_CURR"]
+    month = rows["MONTHS_BALANCE"]
+    late = rows["DPD"] > 0
+    recent = month >= -RECENT_MONTHS
+    flags = {
+        f"{prefix}LATE_SHARE": late,
+        f"{prefix}LATE_WITH_TOLERANCE_SHARE": rows["DPD_WITH_TOLERANCE"] > 0,
+    }
+    shares = pd.DataFrame(flags).groupby(client).mean().astype("float32")
+    return {
+        **{name: shares[name] for name in shares},
+        f"{prefix}RECENT_LATE_SHARE": (
+            late[recent].groupby(client[recent]).mean().astype("float32")
+        ),
+        # MONTHS_BALANCE counts back from the application, so -1 is the latest month.
+        f"{prefix}MONTHS_SINCE_LATE": -month[late].groupby(client[late]).max().astype("float32"),
+    }
+
+
 def pos_cash_features(pos: pd.DataFrame) -> pd.DataFrame:
     """Aggregate monthly POS and cash loan rows per client, keeping every row."""
     rows = pos[list(POS_CASH_COLUMNS)].rename(
         columns={"SK_DPD": "DPD", "SK_DPD_DEF": "DPD_WITH_TOLERANCE"}
     )
     clients = pd.Index(rows["SK_ID_CURR"].unique(), name="SK_ID_CURR").sort_values()
-    delays = _aggregate_rows(rows, "POS_", "POS_RECORD_COUNT", POS_CASH_AGGREGATIONS, clients)
+    delays = _aggregate_rows(rows, "POS_", "POS_RECORD_COUNT", DPD_AGGREGATIONS, clients)
 
     client = rows["SK_ID_CURR"]
     month = rows["MONTHS_BALANCE"]
-    late = rows["DPD"] > 0
-    recent = month >= -RECENT_MONTHS
-    status = rows["NAME_CONTRACT_STATUS"]
+    lateness = _monthly_lateness(rows, "POS_")
     flags = {
-        "POS_LATE_SHARE": late,
-        "POS_LATE_WITH_TOLERANCE_SHARE": rows["DPD_WITH_TOLERANCE"] > 0,
-        **{
-            f"POS_STATUS_{label}_SHARE": status == value
-            for value, label in POS_CASH_STATUSES.items()
-        },
-        "POS_STATUS_OTHER_SHARE": ~status.isin(POS_CASH_STATUSES),
+        "POS_LATE_SHARE": lateness.pop("POS_LATE_SHARE"),
+        "POS_LATE_WITH_TOLERANCE_SHARE": lateness.pop("POS_LATE_WITH_TOLERANCE_SHARE"),
     }
-    shares = pd.DataFrame(flags).groupby(client).mean().astype("float32")
+    statuses = pd.DataFrame(_status_shares(rows["NAME_CONTRACT_STATUS"], "POS_"))
+    shares = pd.DataFrame(flags).join(statuses.groupby(client).mean().astype("float32"))
 
     ordered = rows[["SK_ID_CURR", "SK_ID_PREV", "MONTHS_BALANCE", "CNT_INSTALMENT"]].sort_values(
         "MONTHS_BALANCE"
@@ -495,9 +570,7 @@ def pos_cash_features(pos: pd.DataFrame) -> pd.DataFrame:
         "POS_LOAN_COUNT": rows.groupby("SK_ID_CURR")["SK_ID_PREV"].nunique().astype("int16"),
         "POS_FIRST_MONTH": by_client.min(),
         "POS_LAST_MONTH": by_client.max(),
-        "POS_RECENT_LATE_SHARE": late[recent].groupby(client[recent]).mean().astype("float32"),
-        # MONTHS_BALANCE counts back from the application, so -1 is the latest month.
-        "POS_MONTHS_SINCE_LATE": -month[late].groupby(client[late]).max().astype("float32"),
+        **lateness,
         "POS_LOAN_TERM_MEAN": terms.mean().astype("float32"),
         "POS_LOAN_TERM_MAX": terms.max().astype("float32"),
         "POS_REMAINING_INSTALMENTS": (
@@ -507,3 +580,67 @@ def pos_cash_features(pos: pd.DataFrame) -> pd.DataFrame:
         ),
     }
     return pd.concat([pd.DataFrame(others, index=clients), shares, delays], axis=1)
+
+
+def installments_features(payments: pd.DataFrame) -> pd.DataFrame:
+    """Aggregate per client, after adding up the payments of each installment."""
+    grouped = payments.groupby(list(INSTALLMENT_KEY), sort=False)
+    rows = pd.DataFrame(
+        {
+            "DUE_DAY": grouped["DAYS_INSTALMENT"].first(),
+            "AMT_DUE": grouped["AMT_INSTALMENT"].first(),
+            "AMT_PAID": grouped["AMT_PAYMENT"].sum(min_count=1),
+            "PAYMENT_DAY": grouped["DAYS_ENTRY_PAYMENT"].max(),
+            "PAYMENT_COUNT": grouped["AMT_PAYMENT"].count(),
+        }
+    ).reset_index()
+    delay = rows["PAYMENT_DAY"] - rows["DUE_DAY"]
+    rows["DAYS_LATE"] = delay.clip(lower=0)
+    rows["DAYS_EARLY"] = (-delay).clip(lower=0)
+    rows["PAID_SHARE"] = safe_ratio(rows["AMT_PAID"], rows["AMT_DUE"])
+    # An overpayment must not offset what is unpaid on another installment.
+    rows["SHORTFALL"] = (rows["AMT_DUE"] - rows["AMT_PAID"]).clip(lower=0)
+
+    clients = pd.Index(rows["SK_ID_CURR"].unique(), name="SK_ID_CURR").sort_values()
+    aggregates = _aggregate_rows(rows, "INSTAL_", "INSTAL_COUNT", INSTALLMENT_AGGREGATIONS, clients)
+
+    client = rows["SK_ID_CURR"]
+    # Without a recorded payment, lateness is unknown rather than false.
+    late = (rows["DAYS_LATE"] > 0).where(rows["DAYS_LATE"].notna()).astype("float32")
+    recent = rows["DUE_DAY"] >= -RECENT_DAYS
+    was_late = late == 1
+    split = rows["PAYMENT_COUNT"] > 1
+    others = {
+        "INSTAL_HAS_HISTORY": pd.Series(1, index=clients, dtype="int8"),
+        "INSTAL_SPLIT_SHARE": split.groupby(client).mean().astype("float32"),
+        "INSTAL_LATE_SHARE": late.groupby(client).mean(),
+        "INSTAL_RECENT_LATE_SHARE": late[recent].groupby(client[recent]).mean(),
+        "INSTAL_DAYS_SINCE_LATE": (
+            -rows.loc[was_late, "DUE_DAY"].groupby(client[was_late]).max().astype("float32")
+        ),
+    }
+    return pd.concat([pd.DataFrame(others, index=clients), aggregates], axis=1)
+
+
+def credit_card_features(cards: pd.DataFrame) -> pd.DataFrame:
+    """Aggregate monthly credit card rows per client, keeping every row."""
+    rows = cards[list(CREDIT_CARD_COLUMNS)].rename(columns=CREDIT_CARD_NAMES)
+    rows["CREDIT_USE"] = safe_ratio(rows["BALANCE"], rows["CREDIT_LIMIT"])
+    clients = pd.Index(rows["SK_ID_CURR"].unique(), name="SK_ID_CURR").sort_values()
+    aggregates = _aggregate_rows(rows, "CC_", "CC_RECORD_COUNT", CREDIT_CARD_AGGREGATIONS, clients)
+
+    client = rows["SK_ID_CURR"]
+    month = rows["MONTHS_BALANCE"]
+    statuses = pd.DataFrame(_status_shares(rows["NAME_CONTRACT_STATUS"], "CC_"))
+    recent = month >= -RECENT_USE_MONTHS
+    by_client = month.groupby(client)
+    others = {
+        "CC_HAS_HISTORY": pd.Series(1, index=clients, dtype="int8"),
+        "CC_CARD_COUNT": rows.groupby("SK_ID_CURR")["SK_ID_PREV"].nunique().astype("int16"),
+        "CC_FIRST_MONTH": by_client.min(),
+        "CC_LAST_MONTH": by_client.max(),
+        "CC_CREDIT_USE_RECENT": rows.loc[recent, "CREDIT_USE"].groupby(client[recent]).mean(),
+        **_monthly_lateness(rows, "CC_"),
+    }
+    shares = statuses.groupby(client).mean().astype("float32")
+    return pd.concat([pd.DataFrame(others, index=clients), shares, aggregates], axis=1)

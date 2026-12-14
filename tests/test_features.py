@@ -8,14 +8,18 @@ from oc_p06_credit_scoring_mlops.features import (
     BUREAU_BALANCE_COLUMNS,
     BUREAU_COLUMNS,
     BUREAU_REQUEST_COLUMNS,
+    CREDIT_CARD_COLUMNS,
     DOCUMENT_COLUMNS,
     HOUSING_COLUMNS,
+    INSTALLMENT_COLUMNS,
     POS_CASH_COLUMNS,
     PREVIOUS_COLUMNS,
     SCORE_COLUMNS,
     application_features,
     bureau_balance_features,
     bureau_features,
+    credit_card_features,
+    installments_features,
     pos_cash_features,
     previous_application_features,
     safe_ratio,
@@ -580,3 +584,190 @@ def test_pos_one_row_per_client_and_input_untouched() -> None:
     assert np.isnan(result.loc[300, "POS_REMAINING_INSTALMENTS"])
     assert not np.isinf(result.to_numpy(dtype="float64")).any()
     pd.testing.assert_frame_equal(pos, before)
+
+
+def make_payments(*payments: dict) -> pd.DataFrame:
+    """Build payment rows from defaults and the values given for each one."""
+    defaults = {
+        "SK_ID_CURR": 100,
+        "SK_ID_PREV": 1,
+        "NUM_INSTALMENT_VERSION": 1,
+        "NUM_INSTALMENT_NUMBER": 1,
+        "DAYS_INSTALMENT": -100,
+        "DAYS_ENTRY_PAYMENT": -100,
+        "AMT_INSTALMENT": 50.0,
+        "AMT_PAYMENT": 50.0,
+    }
+    rows = [defaults | payment for payment in payments]
+    return pd.DataFrame(rows, columns=list(INSTALLMENT_COLUMNS))
+
+
+def test_partial_payments_are_added_up_before_shortfall_and_lateness() -> None:
+    payments = make_payments(
+        {"AMT_PAYMENT": 20.0, "DAYS_ENTRY_PAYMENT": -110},
+        {"AMT_PAYMENT": 30.0, "DAYS_ENTRY_PAYMENT": -95},
+    )
+    client = installments_features(payments).loc[100]
+    assert client["INSTAL_COUNT"] == 1
+    assert client["INSTAL_SPLIT_SHARE"] == 1
+    assert client["INSTAL_AMT_DUE_SUM"] == 50
+    assert client["INSTAL_AMT_PAID_SUM"] == 50
+    assert client["INSTAL_SHORTFALL_MAX"] == 0
+    assert client["INSTAL_PAID_SHARE_MIN"] == 1
+    # The last payment, 5 days after the due date, decides.
+    assert client["INSTAL_DAYS_LATE_MAX"] == 5
+    assert client["INSTAL_DAYS_EARLY_MAX"] == 0
+    assert client["INSTAL_LATE_SHARE"] == 1
+
+
+def test_installment_key_and_clipping() -> None:
+    payments = make_payments(
+        {"DAYS_ENTRY_PAYMENT": -110},
+        {"NUM_INSTALMENT_VERSION": 2, "DAYS_ENTRY_PAYMENT": -97},
+        {"NUM_INSTALMENT_NUMBER": 2},
+        {"SK_ID_PREV": 2},
+    )
+    client = installments_features(payments).loc[100]
+    assert client["INSTAL_COUNT"] == 4
+    assert client["INSTAL_SPLIT_SHARE"] == 0
+    assert client["INSTAL_DAYS_LATE_SUM"] == 3
+    assert client["INSTAL_DAYS_EARLY_SUM"] == 10
+
+
+def test_overpayment_does_not_offset_an_unpaid_amount() -> None:
+    payments = make_payments(
+        {"AMT_PAYMENT": 80.0},
+        {"NUM_INSTALMENT_NUMBER": 2, "AMT_PAYMENT": 40.0},
+    )
+    client = installments_features(payments).loc[100]
+    assert client["INSTAL_SHORTFALL_SUM"] == 10
+    assert client["INSTAL_PAID_SHARE_MAX"] == pytest.approx(1.6)
+
+
+def test_paid_share_is_safe_on_a_zero_amount_due() -> None:
+    result = installments_features(make_payments({"AMT_INSTALMENT": 0.0}))
+    assert np.isnan(result.loc[100, "INSTAL_PAID_SHARE_MEAN"])
+    assert result.loc[100, "INSTAL_SHORTFALL_SUM"] == 0
+    assert not np.isinf(result.to_numpy(dtype="float64")).any()
+
+
+def test_installment_without_a_payment_stays_missing() -> None:
+    missing = {"AMT_PAYMENT": np.nan, "DAYS_ENTRY_PAYMENT": np.nan}
+    payments = make_payments(
+        missing,
+        {"SK_ID_CURR": 200} | missing,
+        {"SK_ID_CURR": 200, "NUM_INSTALMENT_NUMBER": 2, "DAYS_ENTRY_PAYMENT": -90},
+    )
+    result = installments_features(payments)
+    for column in ("AMT_PAID_SUM", "SHORTFALL_SUM", "DAYS_LATE_SUM", "LATE_SHARE"):
+        assert np.isnan(result.loc[100, f"INSTAL_{column}"])
+    assert result.loc[100, "INSTAL_COUNT"] == 1
+    # The unpaid installment is left out of the late share.
+    assert result.loc[200, "INSTAL_LATE_SHARE"] == 1
+    assert result.loc[200, "INSTAL_AMT_PAID_SUM"] == 50
+
+
+def test_installment_recent_lateness_boundary() -> None:
+    days = [(-366, -360), (-365, -364), (-30, -30)]
+    payments = make_payments(
+        *[
+            {"NUM_INSTALMENT_NUMBER": number, "DAYS_INSTALMENT": due, "DAYS_ENTRY_PAYMENT": paid}
+            for number, (due, paid) in enumerate(days)
+        ],
+        {"SK_ID_CURR": 200, "DAYS_INSTALMENT": -400, "DAYS_ENTRY_PAYMENT": -400},
+    )
+    result = installments_features(payments)
+    assert result.shape == (2, 27)
+    assert result.columns.is_unique
+    assert result.loc[100, "INSTAL_LATE_SHARE"] == pytest.approx(2 / 3)
+    assert result.loc[100, "INSTAL_RECENT_LATE_SHARE"] == 0.5
+    assert result.loc[100, "INSTAL_DAYS_SINCE_LATE"] == 365
+    assert np.isnan(result.loc[200, "INSTAL_RECENT_LATE_SHARE"])
+    assert np.isnan(result.loc[200, "INSTAL_DAYS_SINCE_LATE"])
+
+
+def test_installments_one_row_per_client_and_input_untouched() -> None:
+    payments = make_payments({"SK_ID_CURR": 300}, {}, {"SK_ID_CURR": 300})
+    before = payments.copy()
+    result = installments_features(payments)
+    assert result.index.name == "SK_ID_CURR"
+    assert result.index.tolist() == [100, 300]
+    assert (result["INSTAL_HAS_HISTORY"] == 1).all()
+    pd.testing.assert_frame_equal(payments, before)
+
+
+def make_cards(*records: dict) -> pd.DataFrame:
+    """Build monthly card rows from defaults and the values given for each one."""
+    defaults = {column: 0.0 for column in CREDIT_CARD_COLUMNS} | {
+        "SK_ID_PREV": 1,
+        "SK_ID_CURR": 100,
+        "MONTHS_BALANCE": -1,
+        "NAME_CONTRACT_STATUS": "Active",
+        "AMT_CREDIT_LIMIT_ACTUAL": 1000.0,
+    }
+    df = pd.DataFrame([defaults | record for record in records])
+    return df.astype({"NAME_CONTRACT_STATUS": "category"})
+
+
+def test_credit_use_is_safe_on_a_zero_limit_and_keeps_negative_balances() -> None:
+    cards = make_cards(
+        {"AMT_BALANCE": 500.0, "AMT_CREDIT_LIMIT_ACTUAL": 0.0},
+        {"SK_ID_CURR": 200, "AMT_BALANCE": -100.0},
+    )
+    result = credit_card_features(cards)
+    assert np.isnan(result.loc[100, "CC_CREDIT_USE_MAX"])
+    assert np.isnan(result.loc[100, "CC_CREDIT_USE_RECENT"])
+    assert result.loc[200, "CC_BALANCE_MEAN"] == -100
+    assert result.loc[200, "CC_CREDIT_USE_MEAN"] == pytest.approx(-0.1)
+    assert not np.isinf(result.to_numpy(dtype="float64")).any()
+
+
+def test_recent_credit_use_and_lateness_boundaries() -> None:
+    cards = make_cards(
+        {"MONTHS_BALANCE": -13, "AMT_BALANCE": 900.0, "SK_DPD": 30},
+        {"MONTHS_BALANCE": -12, "SK_DPD": 5, "SK_DPD_DEF": 5},
+        {"MONTHS_BALANCE": -4, "AMT_BALANCE": 700.0},
+        {"MONTHS_BALANCE": -3, "AMT_BALANCE": 200.0},
+        {"MONTHS_BALANCE": -1, "AMT_BALANCE": 400.0},
+        {"SK_ID_CURR": 200, "MONTHS_BALANCE": -20},
+    )
+    result = credit_card_features(cards)
+    assert result.loc[100, "CC_CREDIT_USE_RECENT"] == pytest.approx(0.3)
+    assert result.loc[100, "CC_CREDIT_USE_MAX"] == pytest.approx(0.9)
+    assert result.loc[100, "CC_LATE_SHARE"] == pytest.approx(0.4)
+    assert result.loc[100, "CC_LATE_WITH_TOLERANCE_SHARE"] == pytest.approx(0.2)
+    assert result.loc[100, "CC_RECENT_LATE_SHARE"] == 0.25
+    assert result.loc[100, "CC_MONTHS_SINCE_LATE"] == 12
+    assert np.isnan(result.loc[200, "CC_CREDIT_USE_RECENT"])
+    assert np.isnan(result.loc[200, "CC_RECENT_LATE_SHARE"])
+
+
+def test_card_status_shares_and_fixed_columns() -> None:
+    statuses = ["Active", "Completed", "Demand", "Never seen"]
+    result = credit_card_features(
+        make_cards(*[{"NAME_CONTRACT_STATUS": status} for status in statuses])
+    )
+    assert result.shape == (1, 38)
+    assert result.columns.is_unique
+    shares = result[[column for column in result if column.startswith("CC_STATUS_")]]
+    np.testing.assert_allclose(shares.sum(axis=1), 1)
+    assert result.loc[100, "CC_STATUS_SIGNED_SHARE"] == 0
+    assert result.loc[100, "CC_STATUS_OTHER_SHARE"] == 0.5
+
+
+def test_card_sum_of_only_missing_values_stays_missing() -> None:
+    cards = make_cards(*[{"AMT_DRAWINGS_ATM_CURRENT": np.nan}] * 2)
+    client = credit_card_features(cards).loc[100]
+    assert np.isnan(client["CC_CASH_DRAWINGS_SUM"])
+    assert client["CC_DRAWINGS_SUM"] == 0
+
+
+def test_cards_one_row_per_client_and_input_untouched() -> None:
+    cards = make_cards({"SK_ID_CURR": 300, "SK_ID_PREV": 3}, {}, {"SK_ID_PREV": 2})
+    before = cards.copy()
+    result = credit_card_features(cards)
+    assert result.index.name == "SK_ID_CURR"
+    assert result.index.tolist() == [100, 300]
+    assert result.loc[100, "CC_CARD_COUNT"] == 2
+    assert (result["CC_HAS_HISTORY"] == 1).all()
+    pd.testing.assert_frame_equal(cards, before)
