@@ -4,11 +4,16 @@ import pytest
 
 from oc_p06_credit_scoring_mlops.features import (
     APPLICATION_COLUMNS,
+    BALANCE_STATUSES,
+    BUREAU_BALANCE_COLUMNS,
+    BUREAU_COLUMNS,
     BUREAU_REQUEST_COLUMNS,
     DOCUMENT_COLUMNS,
     HOUSING_COLUMNS,
     SCORE_COLUMNS,
     application_features,
+    bureau_balance_features,
+    bureau_features,
     safe_ratio,
 )
 
@@ -177,3 +182,154 @@ def test_text_and_missing_values_are_kept_and_input_untouched(application: pd.Da
     assert all(isinstance(result[column].dtype, pd.CategoricalDtype) for column in TEXT_VALUES)
     assert result.loc[0, ["OCCUPATION_TYPE", "OWN_CAR_AGE"]].isna().all()
     pd.testing.assert_frame_equal(application, before)
+
+
+def make_balance(statuses: dict[int, str]) -> pd.DataFrame:
+    """Build monthly rows from one status per month, the last one being month 0."""
+    rows = [
+        (credit, month - len(values) + 1, status)
+        for credit, values in statuses.items()
+        for month, status in enumerate(values)
+    ]
+    df = pd.DataFrame(rows, columns=list(BUREAU_BALANCE_COLUMNS))
+    return df.astype({"STATUS": "category"})
+
+
+def make_bureau(*credits: dict) -> pd.DataFrame:
+    """Build bureau rows from defaults and the values given for each credit."""
+    defaults = {column: 1.0 for column in BUREAU_COLUMNS} | {
+        "SK_ID_CURR": 100,
+        "CREDIT_ACTIVE": "Active",
+        "CREDIT_TYPE": "Consumer credit",
+        "DAYS_CREDIT": -100,
+        "DAYS_CREDIT_UPDATE": -10,
+    }
+    rows = [defaults | {"SK_ID_BUREAU": number} | credit for number, credit in enumerate(credits)]
+    return pd.DataFrame(rows).astype({"CREDIT_ACTIVE": "category", "CREDIT_TYPE": "category"})
+
+
+@pytest.fixture
+def no_balance() -> pd.DataFrame:
+    return bureau_balance_features(make_balance({999: "0"}))
+
+
+def test_balance_months_and_status_shares() -> None:
+    result = bureau_balance_features(make_balance({1: "01C0", 2: "XC"}))
+    assert result.index.tolist() == [1, 2]
+    assert result["BUREAU_BALANCE_MONTHS"].tolist() == [4, 2]
+    assert result["BUREAU_BALANCE_FIRST_MONTH"].tolist() == [-3, -1]
+    assert result["BUREAU_BALANCE_LAST_MONTH"].tolist() == [0, 0]
+    shares = result[[f"BUREAU_BALANCE_STATUS_{status}_SHARE" for status in BALANCE_STATUSES]]
+    np.testing.assert_allclose(shares.sum(axis=1), 1)
+    assert result.loc[1, "BUREAU_BALANCE_STATUS_0_SHARE"] == 0.5
+    assert result.loc[1, "BUREAU_BALANCE_STATUS_5_SHARE"] == 0
+
+
+def test_balance_worst_status_and_months_since_late() -> None:
+    result = bureau_balance_features(make_balance({1: "31C0", 2: "XC", 3: "00", 4: "01"}))
+    np.testing.assert_allclose(result["BUREAU_BALANCE_WORST_STATUS"], [3, np.nan, 0, 1])
+    np.testing.assert_allclose(result["BUREAU_BALANCE_MONTHS_SINCE_LATE"], [2, np.nan, np.nan, 0])
+
+
+def test_late_bureau_rows_are_dropped(no_balance: pd.DataFrame) -> None:
+    bureau = make_bureau(
+        {"DAYS_CREDIT_UPDATE": 0},
+        {"DAYS_CREDIT_UPDATE": 5},
+        {"SK_ID_CURR": 200, "DAYS_CREDIT_UPDATE": 1},
+    )
+    result = bureau_features(bureau, no_balance)
+    assert result.index.tolist() == [100]
+    assert result.loc[100, "BUREAU_CREDIT_COUNT"] == 1
+
+
+def test_old_bureau_days_become_missing(no_balance: pd.DataFrame) -> None:
+    columns = ["DAYS_CREDIT_ENDDATE", "DAYS_ENDDATE_FACT", "DAYS_CREDIT_UPDATE"]
+    bureau = make_bureau({"CREDIT_ACTIVE": "Closed"} | dict.fromkeys(columns, -40_000))
+    result = bureau_features(bureau, no_balance)
+    assert result.loc[100, "BUREAU_CREDIT_COUNT"] == 1
+    for name in [
+        "BUREAU_DAYS_CREDIT_ENDDATE_MIN",
+        "BUREAU_DAYS_CREDIT_UPDATE_MEAN",
+        "BUREAU_CLOSED_DAYS_ENDDATE_FACT_MAX",
+    ]:
+        assert np.isnan(result.loc[100, name])
+
+
+def test_negative_debts_and_limits_are_kept(no_balance: pd.DataFrame) -> None:
+    bureau = make_bureau(
+        {"AMT_CREDIT_SUM_DEBT": -50.0, "AMT_CREDIT_SUM_LIMIT": -20.0},
+        {"AMT_CREDIT_SUM_DEBT": 10.0, "AMT_CREDIT_SUM_LIMIT": 5.0},
+    )
+    result = bureau_features(bureau, no_balance)
+    assert result.loc[100, "BUREAU_ACTIVE_AMT_CREDIT_SUM_DEBT_SUM"] == -40
+    assert result.loc[100, "BUREAU_AMT_CREDIT_SUM_LIMIT_SUM"] == -15
+
+
+def test_active_and_closed_splits(no_balance: pd.DataFrame) -> None:
+    bureau = make_bureau(
+        {"CREDIT_ACTIVE": "Active", "AMT_CREDIT_SUM": 10.0},
+        {"CREDIT_ACTIVE": "Closed", "AMT_CREDIT_SUM": 20.0},
+        {"CREDIT_ACTIVE": "Sold", "AMT_CREDIT_SUM": 40.0},
+        {"CREDIT_ACTIVE": "Bad debt", "AMT_CREDIT_SUM": 80.0},
+    )
+    client = bureau_features(bureau, no_balance).loc[100]
+    assert client["BUREAU_CREDIT_COUNT"] == 4
+    assert client["BUREAU_AMT_CREDIT_SUM_SUM"] == 150
+    assert client["BUREAU_ACTIVE_AMT_CREDIT_SUM_SUM"] == 10
+    assert client["BUREAU_CLOSED_AMT_CREDIT_SUM_SUM"] == 20
+    assert client["BUREAU_STATUS_ACTIVE_SHARE"] == 0.25
+    assert client["BUREAU_STATUS_SOLD_OR_BAD_DEBT_SHARE"] == 0.5
+
+
+def test_fixed_columns_without_rows_in_a_category(no_balance: pd.DataFrame) -> None:
+    result = bureau_features(make_bureau({"CREDIT_TYPE": "Interbank credit"}), no_balance)
+    assert result.shape == (1, 113)
+    assert result.loc[100, "BUREAU_TYPE_OTHER_SHARE"] == 1
+    assert result.loc[100, "BUREAU_TYPE_MORTGAGE_SHARE"] == 0
+    assert result.loc[100, "BUREAU_CLOSED_CREDIT_COUNT"] == 0
+    assert np.isnan(result.loc[100, "BUREAU_CLOSED_AMT_CREDIT_SUM_SUM"])
+
+
+def test_sum_of_only_missing_values_stays_missing(no_balance: pd.DataFrame) -> None:
+    bureau = make_bureau({"AMT_ANNUITY": np.nan}, {"AMT_ANNUITY": np.nan})
+    client = bureau_features(bureau, no_balance).loc[100]
+    assert np.isnan(client["BUREAU_ACTIVE_AMT_ANNUITY_SUM"])
+    assert client["BUREAU_ACTIVE_ANNUITY_KNOWN_SHARE"] == 0
+
+
+def test_balance_features_reach_the_client() -> None:
+    balance = bureau_balance_features(make_balance({0: "002", 1: "C0"}))
+    bureau = make_bureau({}, {"CREDIT_ACTIVE": "Closed"}, {})
+    client = bureau_features(bureau, balance).loc[100]
+    assert client["BUREAU_BALANCE_MONTHS_SUM"] == 5
+    assert client["BUREAU_BALANCE_WORST_STATUS_MAX"] == 2
+    assert client["BUREAU_CLOSED_BALANCE_WORST_STATUS_MAX"] == 0
+    assert client["BUREAU_BALANCE_STATUS_C_SHARE"] == 0.25
+
+
+def test_client_keeps_oldest_latest_and_most_recent_late_month() -> None:
+    balance = make_balance({0: "010", 1: "010"})
+    # Credit 0 covers months -10 to -8 and credit 1 months -4 to -2.
+    balance["MONTHS_BALANCE"] -= balance["SK_ID_BUREAU"].map({0: 8, 1: 2})
+    client = bureau_features(make_bureau({}, {}), bureau_balance_features(balance)).loc[100]
+    assert client["BUREAU_BALANCE_FIRST_MONTH_MIN"] == -10
+    assert client["BUREAU_BALANCE_LAST_MONTH_MAX"] == -2
+    assert client["BUREAU_BALANCE_MONTHS_SINCE_LATE_MIN"] == 3
+
+
+def test_credits_without_balance_give_missing_features(no_balance: pd.DataFrame) -> None:
+    client = bureau_features(make_bureau({}), no_balance).loc[100]
+    assert np.isnan(client["BUREAU_BALANCE_MONTHS_SUM"])
+    assert np.isnan(client["BUREAU_BALANCE_STATUS_0_SHARE"])
+
+
+def test_bureau_one_row_per_client_and_inputs_untouched(no_balance: pd.DataFrame) -> None:
+    bureau = make_bureau({"SK_ID_CURR": 200, "AMT_CREDIT_SUM": 0.0}, {}, {"SK_ID_CURR": 200})
+    before = bureau.copy()
+    result = bureau_features(bureau, no_balance)
+    assert result.index.name == "SK_ID_CURR"
+    assert result.index.tolist() == [100, 200]
+    assert result.columns.is_unique
+    assert (result["BUREAU_HAS_HISTORY"] == 1).all()
+    assert not np.isinf(result.to_numpy(dtype="float64")).any()
+    pd.testing.assert_frame_equal(bureau, before)

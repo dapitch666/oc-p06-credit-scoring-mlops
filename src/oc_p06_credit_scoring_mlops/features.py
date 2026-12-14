@@ -105,6 +105,59 @@ APPLICATION_COLUMNS = (
 )
 
 
+BUREAU_BALANCE_COLUMNS = ("SK_ID_BUREAU", "MONTHS_BALANCE", "STATUS")
+BUREAU_COLUMNS = (
+    "SK_ID_CURR",
+    "SK_ID_BUREAU",
+    "CREDIT_ACTIVE",
+    "CREDIT_TYPE",
+    "DAYS_CREDIT",
+    "DAYS_CREDIT_ENDDATE",
+    "DAYS_ENDDATE_FACT",
+    "DAYS_CREDIT_UPDATE",
+    "CREDIT_DAY_OVERDUE",
+    "AMT_CREDIT_MAX_OVERDUE",
+    "AMT_CREDIT_SUM",
+    "AMT_CREDIT_SUM_DEBT",
+    "AMT_CREDIT_SUM_OVERDUE",
+    "AMT_CREDIT_SUM_LIMIT",
+    "AMT_ANNUITY",
+    "CNT_CREDIT_PROLONG",
+)
+# No credit of a current client can be more than 100 years old.
+OLDEST_BUREAU_DAY = -36500
+CLEANED_BUREAU_DAYS = ("DAYS_CREDIT_ENDDATE", "DAYS_ENDDATE_FACT", "DAYS_CREDIT_UPDATE")
+# Apart from C closed and X unknown, 0 to 5 are increasing days-past-due levels.
+BALANCE_STATUSES = ("0", "1", "2", "3", "4", "5", "C", "X")
+DPD_STATUSES = ("0", "1", "2", "3", "4", "5")
+LATE_STATUSES = ("1", "2", "3", "4", "5")
+CREDIT_TYPE_GROUPS = {
+    "Consumer credit": "CONSUMER",
+    "Credit card": "CREDIT_CARD",
+    "Car loan": "CAR",
+    "Mortgage": "MORTGAGE",
+    "Microloan": "MICROLOAN",
+}
+BUREAU_AGGREGATIONS = {
+    "DAYS_CREDIT": ("min", "max", "mean"),
+    "DAYS_CREDIT_ENDDATE": ("min", "max", "mean"),
+    "DAYS_CREDIT_UPDATE": ("mean",),
+    "CREDIT_DAY_OVERDUE": ("max", "mean"),
+    "AMT_CREDIT_MAX_OVERDUE": ("mean",),
+    "AMT_CREDIT_SUM": ("max", "mean", "sum"),
+    "AMT_CREDIT_SUM_DEBT": ("max", "mean", "sum"),
+    "AMT_CREDIT_SUM_OVERDUE": ("mean", "sum"),
+    "AMT_CREDIT_SUM_LIMIT": ("mean", "sum"),
+    "AMT_ANNUITY": ("max", "mean", "sum"),
+    "CNT_CREDIT_PROLONG": ("sum",),
+    "BUREAU_BALANCE_MONTHS": ("mean", "sum"),
+    "BUREAU_BALANCE_FIRST_MONTH": ("min",),
+    "BUREAU_BALANCE_LAST_MONTH": ("max",),
+    "BUREAU_BALANCE_WORST_STATUS": ("max",),
+    "BUREAU_BALANCE_MONTHS_SINCE_LATE": ("min",),
+}
+
+
 def safe_ratio(numerator: pd.Series, denominator: pd.Series) -> pd.Series:
     """Divide two series, giving a missing value for a zero or missing denominator."""
     return (numerator / denominator.where(denominator != 0)).astype("float32")
@@ -147,3 +200,99 @@ def application_features(application: pd.DataFrame) -> pd.DataFrame:
         "AGE_AT_LOAN_END_YEARS": (age_years + credit_term / 12).astype("float32"),
     }
     return df.assign(**new_columns)
+
+
+def bureau_balance_features(balance: pd.DataFrame) -> pd.DataFrame:
+    """Aggregate the monthly statuses of each bureau credit."""
+    months = balance.groupby("SK_ID_BUREAU")["MONTHS_BALANCE"].agg(["size", "min", "max"])
+    counts = balance.groupby(["SK_ID_BUREAU", "STATUS"], observed=True).size().unstack(fill_value=0)
+    counts.columns = counts.columns.astype(str)
+    counts = counts.reindex(index=months.index, columns=list(BALANCE_STATUSES), fill_value=0)
+
+    reached = counts[list(DPD_STATUSES)] > 0
+    levels = reached * [int(status) for status in DPD_STATUSES]
+    late = balance["STATUS"].isin(LATE_STATUSES)
+    last_late = balance[late].groupby("SK_ID_BUREAU")["MONTHS_BALANCE"].max()
+
+    features = {
+        "MONTHS": months["size"],
+        "FIRST_MONTH": months["min"],
+        "LAST_MONTH": months["max"],
+        **{
+            f"STATUS_{status}_SHARE": safe_ratio(counts[status], months["size"])
+            for status in BALANCE_STATUSES
+        },
+        "WORST_STATUS": levels.max(axis=1).where(reached.any(axis=1)),
+        # MONTHS_BALANCE counts back from the application, so 0 is the latest month.
+        "MONTHS_SINCE_LATE": -last_late.astype("float32").reindex(months.index),
+    }
+    return (
+        pd.DataFrame(features, index=months.index).astype("float32").add_prefix("BUREAU_BALANCE_")
+    )
+
+
+def _aggregate_credits(credits: pd.DataFrame, prefix: str, clients: pd.Index) -> pd.DataFrame:
+    grouped = credits.groupby("SK_ID_CURR")
+    features = {f"{prefix}CREDIT_COUNT": grouped.size()}
+    for column, statistics in BUREAU_AGGREGATIONS.items():
+        for statistic in statistics:
+            # A sum over only missing values must stay missing, not become 0.
+            values = (
+                grouped[column].sum(min_count=1)
+                if statistic == "sum"
+                else grouped[column].agg(statistic)
+            )
+            name = f"{prefix}{column.removeprefix('BUREAU_')}_{statistic.upper()}"
+            features[name] = values.astype("float32")
+    result = pd.DataFrame(features, index=clients)
+    count = f"{prefix}CREDIT_COUNT"
+    result[count] = result[count].fillna(0).astype("int16")
+    return result
+
+
+def bureau_features(bureau: pd.DataFrame, balance: pd.DataFrame) -> pd.DataFrame:
+    """Aggregate bureau credits per client; debt totals are net of credit card credit balances."""
+    # Rows updated after the application hold information that was not available then.
+    credits = bureau[~(bureau["DAYS_CREDIT_UPDATE"] > 0)].copy()
+    for column in CLEANED_BUREAU_DAYS:
+        credits[column] = (
+            credits[column].astype("float32").mask(credits[column] < OLDEST_BUREAU_DAY)
+        )
+    credits = credits.join(balance, on="SK_ID_BUREAU")
+
+    clients = pd.Index(credits["SK_ID_CURR"].unique(), name="SK_ID_CURR").sort_values()
+    active = credits[credits["CREDIT_ACTIVE"] == "Active"]
+    closed = credits[credits["CREDIT_ACTIVE"] == "Closed"]
+    splits = [
+        _aggregate_credits(subset, prefix, clients)
+        for subset, prefix in [
+            (credits, "BUREAU_"),
+            (active, "BUREAU_ACTIVE_"),
+            (closed, "BUREAU_CLOSED_"),
+        ]
+    ]
+
+    kind = credits["CREDIT_TYPE"].astype(object).map(CREDIT_TYPE_GROUPS).fillna("OTHER")
+    flags = {
+        "STATUS_ACTIVE_SHARE": credits["CREDIT_ACTIVE"] == "Active",
+        "STATUS_CLOSED_SHARE": credits["CREDIT_ACTIVE"] == "Closed",
+        "STATUS_SOLD_OR_BAD_DEBT_SHARE": credits["CREDIT_ACTIVE"].isin(["Sold", "Bad debt"]),
+        **{
+            f"TYPE_{group}_SHARE": kind == group
+            for group in (*CREDIT_TYPE_GROUPS.values(), "OTHER")
+        },
+    }
+    shares = pd.DataFrame(flags).groupby(credits["SK_ID_CURR"]).mean()
+    balance_shares = [f"BUREAU_BALANCE_STATUS_{status}_SHARE" for status in BALANCE_STATUSES]
+    others = {
+        "BUREAU_HAS_HISTORY": pd.Series(1, index=clients, dtype="int8"),
+        **{f"BUREAU_{name}": shares[name].astype("float32") for name in shares},
+        **credits.groupby("SK_ID_CURR")[balance_shares].mean().astype("float32"),
+        "BUREAU_CLOSED_DAYS_ENDDATE_FACT_MAX": closed.groupby("SK_ID_CURR")[
+            "DAYS_ENDDATE_FACT"
+        ].max(),
+        "BUREAU_ACTIVE_ANNUITY_KNOWN_SHARE": (
+            active["AMT_ANNUITY"].notna().groupby(active["SK_ID_CURR"]).mean().astype("float32")
+        ),
+    }
+    return pd.concat([pd.DataFrame(others, index=clients), *splits], axis=1)
