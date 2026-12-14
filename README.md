@@ -41,6 +41,13 @@ Run the notebooks in order. To run the exploratory data analysis from the comman
 uv run jupyter nbconvert --to notebook --execute --inplace notebooks/01_eda.ipynb
 ```
 
+To build the features, run the second notebook. It needs about 6 GB of free memory and writes the
+train and test tables to `data/processed/`:
+
+```bash
+uv run jupyter nbconvert --to notebook --execute --inplace notebooks/02_feature_engineering.ipynb
+```
+
 ## Development setup
 
 To work on the code after cloning, install the ruff hooks (lint and format, notebooks included) and
