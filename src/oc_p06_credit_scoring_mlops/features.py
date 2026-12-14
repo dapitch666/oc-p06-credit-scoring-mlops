@@ -240,6 +240,24 @@ PREVIOUS_AGGREGATIONS = {
 }
 
 
+POS_CASH_COLUMNS = (
+    "SK_ID_PREV",
+    "SK_ID_CURR",
+    "MONTHS_BALANCE",
+    "CNT_INSTALMENT",
+    "CNT_INSTALMENT_FUTURE",
+    "NAME_CONTRACT_STATUS",
+    "SK_DPD",
+    "SK_DPD_DEF",
+)
+POS_CASH_AGGREGATIONS = {"DPD": ("max", "mean"), "DPD_WITH_TOLERANCE": ("max", "mean")}
+# The other statuses each cover less than 0.1% of rows.
+POS_CASH_STATUSES = {"Active": "ACTIVE", "Completed": "COMPLETED", "Signed": "SIGNED"}
+RECENT_MONTHS = 12
+# Many running loans were last reported two months before the application, few earlier.
+OPEN_LOAN_FIRST_MONTH = -2
+
+
 def safe_ratio(numerator: pd.Series, denominator: pd.Series) -> pd.Series:
     """Divide two series, giving a missing value for a zero or missing denominator."""
     return (numerator / denominator.where(denominator != 0)).astype("float32")
@@ -435,3 +453,57 @@ def previous_application_features(previous: pd.DataFrame) -> pd.DataFrame:
         ),
     }
     return pd.concat([pd.DataFrame(others, index=clients), shares, *splits], axis=1)
+
+
+def pos_cash_features(pos: pd.DataFrame) -> pd.DataFrame:
+    """Aggregate monthly POS and cash loan rows per client, keeping every row."""
+    rows = pos[list(POS_CASH_COLUMNS)].rename(
+        columns={"SK_DPD": "DPD", "SK_DPD_DEF": "DPD_WITH_TOLERANCE"}
+    )
+    clients = pd.Index(rows["SK_ID_CURR"].unique(), name="SK_ID_CURR").sort_values()
+    delays = _aggregate_rows(rows, "POS_", "POS_RECORD_COUNT", POS_CASH_AGGREGATIONS, clients)
+
+    client = rows["SK_ID_CURR"]
+    month = rows["MONTHS_BALANCE"]
+    late = rows["DPD"] > 0
+    recent = month >= -RECENT_MONTHS
+    status = rows["NAME_CONTRACT_STATUS"]
+    flags = {
+        "POS_LATE_SHARE": late,
+        "POS_LATE_WITH_TOLERANCE_SHARE": rows["DPD_WITH_TOLERANCE"] > 0,
+        **{
+            f"POS_STATUS_{label}_SHARE": status == value
+            for value, label in POS_CASH_STATUSES.items()
+        },
+        "POS_STATUS_OTHER_SHARE": ~status.isin(POS_CASH_STATUSES),
+    }
+    shares = pd.DataFrame(flags).groupby(client).mean().astype("float32")
+
+    ordered = rows[["SK_ID_CURR", "SK_ID_PREV", "MONTHS_BALANCE", "CNT_INSTALMENT"]].sort_values(
+        "MONTHS_BALANCE"
+    )
+    # groupby last() skips missing values, so it gives the latest known term of each loan.
+    terms = (
+        ordered.groupby(["SK_ID_CURR", "SK_ID_PREV"])["CNT_INSTALMENT"].last().groupby("SK_ID_CURR")
+    )
+    last_rows = rows.sort_values("MONTHS_BALANCE").drop_duplicates("SK_ID_PREV", keep="last")
+    open_loans = last_rows[last_rows["MONTHS_BALANCE"] >= OPEN_LOAN_FIRST_MONTH]
+
+    by_client = month.groupby(client)
+    others = {
+        "POS_HAS_HISTORY": pd.Series(1, index=clients, dtype="int8"),
+        "POS_LOAN_COUNT": rows.groupby("SK_ID_CURR")["SK_ID_PREV"].nunique().astype("int16"),
+        "POS_FIRST_MONTH": by_client.min(),
+        "POS_LAST_MONTH": by_client.max(),
+        "POS_RECENT_LATE_SHARE": late[recent].groupby(client[recent]).mean().astype("float32"),
+        # MONTHS_BALANCE counts back from the application, so -1 is the latest month.
+        "POS_MONTHS_SINCE_LATE": -month[late].groupby(client[late]).max().astype("float32"),
+        "POS_LOAN_TERM_MEAN": terms.mean().astype("float32"),
+        "POS_LOAN_TERM_MAX": terms.max().astype("float32"),
+        "POS_REMAINING_INSTALMENTS": (
+            open_loans.groupby("SK_ID_CURR")["CNT_INSTALMENT_FUTURE"]
+            .sum(min_count=1)
+            .astype("float32")
+        ),
+    }
+    return pd.concat([pd.DataFrame(others, index=clients), shares, delays], axis=1)

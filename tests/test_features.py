@@ -10,11 +10,13 @@ from oc_p06_credit_scoring_mlops.features import (
     BUREAU_REQUEST_COLUMNS,
     DOCUMENT_COLUMNS,
     HOUSING_COLUMNS,
+    POS_CASH_COLUMNS,
     PREVIOUS_COLUMNS,
     SCORE_COLUMNS,
     application_features,
     bureau_balance_features,
     bureau_features,
+    pos_cash_features,
     previous_application_features,
     safe_ratio,
 )
@@ -474,3 +476,107 @@ def test_previous_one_row_per_client_and_input_untouched() -> None:
     assert result.index.tolist() == [100, 300]
     assert (result["PREV_HAS_HISTORY"] == 1).all()
     pd.testing.assert_frame_equal(previous, before)
+
+
+def make_pos(*records: dict) -> pd.DataFrame:
+    """Build monthly POS rows from defaults and the values given for each one."""
+    defaults = {
+        "SK_ID_PREV": 1,
+        "SK_ID_CURR": 100,
+        "MONTHS_BALANCE": -1,
+        "CNT_INSTALMENT": 12.0,
+        "CNT_INSTALMENT_FUTURE": 6.0,
+        "NAME_CONTRACT_STATUS": "Active",
+        "SK_DPD": 0,
+        "SK_DPD_DEF": 0,
+    }
+    df = pd.DataFrame([defaults | record for record in records], columns=list(POS_CASH_COLUMNS))
+    return df.astype({"NAME_CONTRACT_STATUS": "category"})
+
+
+def test_pos_keeps_large_delays_and_inconsistent_counts() -> None:
+    pos = make_pos(
+        {"MONTHS_BALANCE": -2, "SK_DPD": 4000},
+        {"CNT_INSTALMENT": 3.0, "CNT_INSTALMENT_FUTURE": 10.0},
+    )
+    client = pos_cash_features(pos).loc[100]
+    assert client["POS_RECORD_COUNT"] == 2
+    assert client["POS_DPD_MAX"] == 4000
+    assert client["POS_DPD_MEAN"] == 2000
+    assert client["POS_REMAINING_INSTALMENTS"] == 10
+
+
+def test_pos_status_shares_and_fixed_columns() -> None:
+    statuses = ["Active", "Completed", "Demand", "Never seen"]
+    pos = make_pos(*[{"NAME_CONTRACT_STATUS": status} for status in statuses])
+    result = pos_cash_features(pos)
+    assert result.shape == (1, 20)
+    assert result.columns.is_unique
+    shares = result[[column for column in result if column.startswith("POS_STATUS_")]]
+    np.testing.assert_allclose(shares.sum(axis=1), 1)
+    assert result.loc[100, "POS_STATUS_SIGNED_SHARE"] == 0
+    assert result.loc[100, "POS_STATUS_OTHER_SHARE"] == 0.5
+
+
+def test_pos_recent_and_old_lateness() -> None:
+    pos = make_pos(
+        {"MONTHS_BALANCE": -13, "SK_DPD": 30, "SK_DPD_DEF": 30},
+        {"MONTHS_BALANCE": -12, "SK_DPD": 5},
+        {"MONTHS_BALANCE": -2},
+        {"MONTHS_BALANCE": -1},
+        {"SK_ID_CURR": 200, "SK_ID_PREV": 2, "MONTHS_BALANCE": -20, "SK_DPD": 1},
+        {"SK_ID_CURR": 300, "SK_ID_PREV": 3},
+    )
+    result = pos_cash_features(pos)
+    assert result.loc[100, "POS_LATE_SHARE"] == 0.5
+    assert result.loc[100, "POS_LATE_WITH_TOLERANCE_SHARE"] == 0.25
+    assert result.loc[100, "POS_RECENT_LATE_SHARE"] == pytest.approx(1 / 3)
+    assert result.loc[100, "POS_MONTHS_SINCE_LATE"] == 12
+    assert result.loc[100, "POS_FIRST_MONTH"] == -13
+    assert result.loc[100, "POS_LAST_MONTH"] == -1
+    assert np.isnan(result.loc[200, "POS_RECENT_LATE_SHARE"])
+    assert result.loc[200, "POS_MONTHS_SINCE_LATE"] == 20
+    assert result.loc[300, "POS_RECENT_LATE_SHARE"] == 0
+    assert np.isnan(result.loc[300, "POS_MONTHS_SINCE_LATE"])
+
+
+def test_pos_loan_term_and_remaining_instalments() -> None:
+    pos = make_pos(
+        # Loan 1 ends at -2 and its term was shortened.
+        {"SK_ID_PREV": 1, "MONTHS_BALANCE": -2, "CNT_INSTALMENT": 10.0},
+        {"SK_ID_PREV": 1, "MONTHS_BALANCE": -3, "CNT_INSTALMENT": 24.0},
+        {"SK_ID_PREV": 2, "CNT_INSTALMENT": 36.0, "CNT_INSTALMENT_FUTURE": 30.0},
+        # Loan 3 stopped too long ago to count as open.
+        {"SK_ID_PREV": 3, "MONTHS_BALANCE": -3, "CNT_INSTALMENT": 50.0},
+    )
+    client = pos_cash_features(pos).loc[100]
+    assert client["POS_LOAN_COUNT"] == 3
+    assert client["POS_LOAN_TERM_MEAN"] == 32
+    assert client["POS_LOAN_TERM_MAX"] == 50
+    assert client["POS_REMAINING_INSTALMENTS"] == 36
+
+
+def test_pos_latest_known_term_but_last_row_for_remaining() -> None:
+    missing = {"CNT_INSTALMENT": np.nan, "CNT_INSTALMENT_FUTURE": np.nan}
+    pos = make_pos({"MONTHS_BALANCE": -2}, {"MONTHS_BALANCE": -1} | missing)
+    client = pos_cash_features(pos).loc[100]
+    assert client["POS_LOAN_TERM_MAX"] == 12
+    # The sum over the only, missing, last value stays missing.
+    assert np.isnan(client["POS_REMAINING_INSTALMENTS"])
+
+
+def test_pos_one_row_per_client_and_input_untouched() -> None:
+    pos = make_pos(
+        {"SK_ID_CURR": 300, "SK_ID_PREV": 3, "MONTHS_BALANCE": -40},
+        {"CNT_INSTALMENT": np.nan, "CNT_INSTALMENT_FUTURE": np.nan},
+    )
+    before = pos.copy()
+    result = pos_cash_features(pos)
+    assert result.index.name == "SK_ID_CURR"
+    # A client without POS rows, such as 200, has no row.
+    assert result.index.tolist() == [100, 300]
+    assert (result["POS_HAS_HISTORY"] == 1).all()
+    assert np.isnan(result.loc[100, "POS_LOAN_TERM_MEAN"])
+    assert np.isnan(result.loc[300, "POS_REMAINING_INSTALMENTS"])
+    assert not np.isinf(result.to_numpy(dtype="float64")).any()
+    pd.testing.assert_frame_equal(pos, before)
