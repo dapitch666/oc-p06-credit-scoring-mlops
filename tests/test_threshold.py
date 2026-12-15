@@ -72,3 +72,34 @@ def test_no_default_refuses_nobody():
 def test_errors(y, proba):
     with pytest.raises(ValueError):
         best_threshold(y, proba)
+
+
+def test_cost_curve_matches_business_cost():
+    from oc_p06_credit_scoring_mlops.threshold import cost_curve
+
+    rng = np.random.default_rng(1)
+    y = rng.integers(0, 2, 150)
+    proba = np.round(rng.random(150), 2)
+    cuts = np.array([0.0, 0.25, 0.5, 0.5001, 0.9, 1.5])
+    expected = [business_cost(y, (proba >= t).astype(int)) for t in cuts]
+    assert cost_curve(y, proba, cuts) == pytest.approx(expected)
+
+
+def test_cost_curve_minimum_is_the_best_threshold():
+    from oc_p06_credit_scoring_mlops.threshold import cost_curve
+
+    rng = np.random.default_rng(2)
+    y = rng.integers(0, 2, 200)
+    proba = rng.random(200)
+    threshold, cost = best_threshold(y, proba)
+    assert cost_curve(y, proba, [threshold])[0] == pytest.approx(cost)
+    assert cost_curve(y, proba, np.linspace(0, 1, 101)).min() >= cost - 1e-12
+
+
+def test_cost_curve_errors():
+    from oc_p06_credit_scoring_mlops.threshold import cost_curve
+
+    with pytest.raises(ValueError):
+        cost_curve([1, 0], [0.5], [0.5])
+    with pytest.raises(ValueError):
+        cost_curve([1, 0], [0.5, np.nan], [0.5])

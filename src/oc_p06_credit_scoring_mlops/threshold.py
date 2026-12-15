@@ -49,3 +49,26 @@ def best_threshold(
     else:
         threshold = float((sorted_scores[cut - 1] + sorted_scores[cut]) / 2)
     return threshold, float(costs[cut])
+
+
+def cost_curve(
+    y_true: object,
+    proba: object,
+    thresholds: object,
+    fn_weight: float = FALSE_NEGATIVE_WEIGHT,
+    fp_weight: float = FALSE_POSITIVE_WEIGHT,
+) -> np.ndarray:
+    """Return the cost per application of 'refuse if proba >= t' for each threshold."""
+    true = as_binary(y_true, "y_true")
+    scores = np.asarray(proba, dtype=float)
+    cuts = np.asarray(thresholds, dtype=float)
+    if scores.ndim != 1 or len(scores) != len(true) or len(true) == 0:
+        raise ValueError("y_true and proba must be non-empty, one-dimensional and of equal length")
+    if np.isnan(scores).any():
+        raise ValueError("proba holds missing values")
+    order = np.sort(scores[true == 1])
+    good = np.sort(scores[true == 0])
+    # A default is a false negative below the cut, a good client a false positive at or above it.
+    false_negatives = np.searchsorted(order, cuts, side="left")
+    false_positives = len(good) - np.searchsorted(good, cuts, side="left")
+    return (fn_weight * false_negatives + fp_weight * false_positives) / len(true)

@@ -31,9 +31,25 @@ def _number_columns(X: pd.DataFrame) -> list[str]:
     ]
 
 
-def build_pipeline(model: BaseEstimator, *, impute: bool = False, scale: bool = False) -> Pipeline:
-    """Drop the constant columns, encode categories, then impute and scale only when asked."""
-    if scale:
+def build_pipeline(
+    model: BaseEstimator,
+    *,
+    impute: bool = False,
+    scale: bool = False,
+    categorical: str = "encode",
+) -> Pipeline:
+    """Drop the constant columns, encode categories, then impute and scale only when asked.
+
+    With categorical="native", the category columns reach the model untouched, as pandas
+    categories, for a model that splits on them directly.
+    """
+    if categorical not in ("encode", "native"):
+        raise ValueError("categorical must be 'encode' or 'native'")
+    if categorical == "native" and scale:
+        raise ValueError("native categories cannot be scaled or one-hot encoded")
+    if categorical == "native":
+        categories: BaseEstimator | str = "passthrough"
+    elif scale:
         categories = OneHotEncoder(handle_unknown="ignore", sparse_output=False)
     else:
         # A missing or unseen category gets its own code, -1, which trees can split on.
@@ -51,5 +67,8 @@ def build_pipeline(model: BaseEstimator, *, impute: bool = False, scale: bool = 
             ("numbers", Pipeline(numbers) if numbers else "passthrough", _number_columns),
         ],
         remainder="drop",
+        verbose_feature_names_out=categorical != "native",
     )
+    if categorical == "native":
+        preprocessing.set_output(transform="pandas")
     return Pipeline([("preprocessing", preprocessing), ("model", model)])

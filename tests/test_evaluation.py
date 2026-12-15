@@ -172,3 +172,34 @@ def test_stratified_sample_keeps_the_rate_and_is_reproducible():
     assert stratified_sample(X, y, 10_000)[0] is X
     with pytest.raises(ValueError):
         stratified_sample(X, y, 0)
+
+
+def test_collect_runs_once_per_fold():
+    X, y = development_rows(make_train())
+    result = cross_validate_oof(
+        DummyClassifier(strategy="prior"),
+        X,
+        y,
+        collect=lambda model: {"prior": float(model.class_prior_[1])},
+    )
+    assert list(result.extras) == ["prior"]
+    assert len(result.extras["prior"]) == 5
+    assert cross_validate_oof(DummyClassifier(), X, y).extras == {}
+
+
+def test_fold_ids_match_the_folds_of_the_cross_validation():
+    from oc_p06_credit_scoring_mlops.evaluation import fold_ids
+
+    X, y = development_rows(make_train())
+    result = cross_validate_oof(DummyClassifier(strategy="prior"), X, y)
+    assert (fold_ids(y) == result.folds).all()
+
+
+def test_on_fold_gets_one_call_per_fold():
+    X, y = development_rows(make_train())
+    calls = []
+    cross_validate_oof(
+        DummyClassifier(strategy="prior"), X, y, on_fold=lambda *args: calls.append(args)
+    )
+    assert [call[:2] for call in calls] == [(n, 5) for n in range(1, 6)]
+    assert all(0 <= call[3] <= 1 for call in calls)

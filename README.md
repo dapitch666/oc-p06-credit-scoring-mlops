@@ -48,6 +48,33 @@ train and test tables to `data/processed/`:
 uv run jupyter nbconvert --to notebook --execute --inplace notebooks/02_feature_engineering.ipynb
 ```
 
+To train the two references and the four first models, run the training script with the MLflow
+server up. It logs six runs to the `credit-scoring` experiment, takes about 27 minutes and peaks
+at about 4 GB of memory:
+
+```bash
+uv run python -m oc_p06_credit_scoring_mlops.train references baselines
+```
+
+To follow a run in the background, send the output to a log file and read it:
+
+```bash
+nohup uv run python -m oc_p06_credit_scoring_mlops.train references baselines > /tmp/train.log 2>&1 &
+tail -f /tmp/train.log
+```
+
+Each run records the git commit and a `git_dirty` flag as tags. The script warns when the working
+tree has uncommitted files and still runs. To test the pipeline first, add `--sample 50000`, which
+runs in about 5 minutes and adds `-sample` to the run names. Add `--dry-run` to print the plan
+without reading data or logging. Run the script without arguments to see all options.
+
+The third notebook trains nothing. It reads the runs from MLflow, builds the results table and
+plots the cost against the threshold. Run the training script first, then run the notebook:
+
+```bash
+uv run jupyter nbconvert --to notebook --execute --inplace notebooks/03_baselines.ipynb
+```
+
 ## Development setup
 
 To work on the code after cloning, install the ruff hooks (lint and format, notebooks included) and

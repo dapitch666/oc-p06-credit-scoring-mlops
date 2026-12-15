@@ -2,7 +2,8 @@
 
 import time
 import warnings
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, field
 
 import numpy as np
 import pandas as pd
@@ -34,6 +35,7 @@ class OofResult:
     fit_seconds: list[float]
     train_auc: list[float]
     validation_auc: list[float]
+    extras: dict[str, list[float]] = field(default_factory=dict)
 
 
 def development_rows(train: pd.DataFrame) -> tuple[pd.DataFrame, pd.Series]:
@@ -60,19 +62,36 @@ def stratified_sample(
     return X.iloc[kept].reset_index(drop=True), y.iloc[kept].reset_index(drop=True)
 
 
+def fold_ids(y: pd.Series, n_splits: int = N_SPLITS, seed: int = SEED) -> np.ndarray:
+    """Return the validation fold of each row, as cross_validate_oof assigns it."""
+    folds = np.empty(len(y), dtype=np.int8)
+    splitter = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=seed)
+    for number, (_, validation_rows) in enumerate(splitter.split(np.zeros(len(y)), y)):
+        folds[validation_rows] = number
+    return folds
+
+
 def cross_validate_oof(
     estimator: BaseEstimator,
     X: pd.DataFrame,
     y: pd.Series,
     n_splits: int = N_SPLITS,
     seed: int = SEED,
+    collect: Callable[[BaseEstimator], dict[str, float]] | None = None,
+    on_fold: Callable[[int, int, float, float], None] | None = None,
 ) -> OofResult:
-    """Fit a fresh clone per stratified fold and return the out-of-fold probabilities."""
+    """Fit a fresh clone per stratified fold and return the out-of-fold probabilities.
+
+    collect reads values from each fitted model, such as a number of trees, once per fold.
+    on_fold is called after each fold with its number, the number of folds, the fit time in
+    seconds and the validation AUC.
+    """
     if len(X) != len(y):
         raise ValueError("X and y must have the same length")
     proba = np.full(len(X), np.nan)
     folds = np.full(len(X), -1, dtype=np.int8)
     seconds, train_auc, validation_auc = [], [], []
+    extras: dict[str, list[float]] = {}
     splitter = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=seed)
     for number, (fit_rows, validation_rows) in enumerate(splitter.split(X, y)):
         model = clone(estimator)
@@ -85,7 +104,11 @@ def cross_validate_oof(
             roc_auc_score(y.iloc[fit_rows], model.predict_proba(X.iloc[fit_rows])[:, 1])
         )
         validation_auc.append(roc_auc_score(y.iloc[validation_rows], proba[validation_rows]))
-    return OofResult(proba, folds, seconds, train_auc, validation_auc)
+        for key, value in (collect(model) if collect else {}).items():
+            extras.setdefault(key, []).append(float(value))
+        if on_fold:
+            on_fold(number + 1, n_splits, seconds[-1], validation_auc[-1])
+    return OofResult(proba, folds, seconds, train_auc, validation_auc, extras)
 
 
 def _crossfit_cost(y: np.ndarray, result: OofResult) -> float:
