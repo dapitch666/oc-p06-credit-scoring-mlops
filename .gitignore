@@ -27,3 +27,4 @@ references/
 .coverage
 htmlcov/
 coverage.xml
+*.log
