@@ -21,7 +21,11 @@ from oc_p06_credit_scoring_mlops.models import EarlyStoppingLGBM
 from oc_p06_credit_scoring_mlops.preprocessing import build_pipeline
 from oc_p06_credit_scoring_mlops.tracking import development_dataset, run_model
 
-FEATURE_SET = "all-features"
+# Feature set key: the tag and run name suffix, then the file read from the processed folder.
+FEATURE_SETS = {
+    "v1": ("all-features", "train.parquet"),
+    "v2": ("features-v2", "train_v2.parquet"),
+}
 LOGREG = {"C": 0.1, "max_iter": 300, "solver": "lbfgs"}
 log = logging.getLogger(__name__)
 
@@ -34,6 +38,12 @@ def n_iterations(model: BaseEstimator) -> dict[str, float]:
 def n_trees(model: BaseEstimator) -> dict[str, float]:
     """Return the number of trees kept by early stopping in a fitted LightGBM pipeline."""
     return {"n_trees": float(model.named_steps["model"].n_trees_)}
+
+
+def lightgbm_gain(model: BaseEstimator) -> pd.Series:
+    """Return the gain of each feature in a fitted LightGBM pipeline."""
+    booster = model.named_steps["model"].model_.booster_
+    return pd.Series(booster.feature_importance("gain"), index=booster.feature_name())
 
 
 def rule_thresholds(X: pd.DataFrame, y: pd.Series) -> dict[str, float]:
@@ -59,6 +69,7 @@ class ModelConfig:
     threshold: float | None = None
     collect: Callable[[BaseEstimator], dict[str, float]] | None = None
     describe: Callable[[pd.DataFrame, pd.Series], dict[str, float]] | None = None
+    importance: Callable[[BaseEstimator], pd.Series] | None = None
 
 
 def _logreg(name: str, weight: str | None) -> ModelConfig:
@@ -86,6 +97,7 @@ def _lightgbm(name: str, weight: str | None) -> ModelConfig:
         params={**EarlyStoppingLGBM(class_weight=weight).get_params(), "categorical": "native"},
         imbalance_handling="class_weight" if weight else "none",
         collect=n_trees,
+        importance=lightgbm_gain,
     )
 
 
@@ -123,9 +135,9 @@ GROUPS: dict[str, tuple[str, ...]] = {
 }
 
 
-def run_name(name: str, sample: int | None = None) -> str:
+def run_name(name: str, sample: int | None = None, features: str = "v1") -> str:
     """Return the MLflow run name of a model, with a suffix when it runs on a sample."""
-    return f"{name}{'-sample' if sample else ''}__{FEATURE_SET}"
+    return f"{name}{'-sample' if sample else ''}__{FEATURE_SETS[features][0]}"
 
 
 def resolve_models(selection: Sequence[str]) -> list[ModelConfig]:
@@ -191,6 +203,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("models", nargs="*", help="model or group names, 'all' to run everything")
     parser.add_argument("--stage", type=_stage, help="stage tag, default: the model's own stage")
     parser.add_argument("--sample", type=_positive, help="run on a stratified sample of N rows")
+    parser.add_argument(
+        "--features", choices=list(FEATURE_SETS), default="v1", help="feature set, default: v1"
+    )
     parser.add_argument("--dry-run", action="store_true", help="print the plan and log nothing")
     parser.add_argument("--tracking-uri", help="MLflow tracking URI, default: MLFLOW_TRACKING_URI")
     return parser
@@ -232,12 +247,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         log.warning("the working tree has uncommitted or untracked files")
     for config in configs:
         stage = args.stage or config.stage
-        log.info("plan: %s, stage=%s, data=%s", run_name(config.name, args.sample), stage, scope)
+        name = run_name(config.name, args.sample, args.features)
+        log.info("plan: %s, stage=%s, data=%s", name, stage, scope)
     if args.dry_run:
         log.info("dry run: nothing was read or logged")
         return 0
 
-    source = processed_dir() / "train.parquet"
+    source = processed_dir() / FEATURE_SETS[args.features][1]
     log.info("reading the development rows from %s", source)
     X, y = development_rows(pd.read_parquet(source))
     dataset_name = None
@@ -252,10 +268,11 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     for position, config in enumerate(configs, start=1):
         stage = args.stage or config.stage
-        log.info("[%d/%d] %s", position, len(configs), run_name(config.name, args.sample))
+        name = run_name(config.name, args.sample, args.features)
+        log.info("[%d/%d] %s", position, len(configs), name)
         tags = {
             "model_family": config.family,
-            "feature_set": FEATURE_SET,
+            "feature_set": FEATURE_SETS[args.features][0],
             "imbalance_handling": config.imbalance_handling,
             "data_scope": scope,
             "stage": stage,
@@ -264,7 +281,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         }
         params = {**config.params, **(config.describe(X, y) if config.describe else {})}
         outcome = run_model(
-            run_name(config.name, args.sample),
+            name,
             config.description,
             tags,
             config.build(),
@@ -276,6 +293,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             dataset=dataset,
             uri=uri,
             on_fold=on_fold,
+            importance=config.importance,
         )
         m = outcome.metrics
         log.info(

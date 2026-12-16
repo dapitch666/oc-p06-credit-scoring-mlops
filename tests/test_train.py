@@ -70,6 +70,20 @@ def test_run_name_marks_samples():
     assert run_name("lightgbm", 500) == "lightgbm-sample__all-features"
 
 
+def test_run_name_marks_the_feature_set():
+    assert run_name("lightgbm", features="v2") == "lightgbm__features-v2"
+    assert run_name("lightgbm", 500, "v2") == "lightgbm-sample__features-v2"
+    with pytest.raises(KeyError):
+        run_name("lightgbm", features="v3")
+
+
+def test_features_option_defaults_to_v1_and_rejects_unknown_sets():
+    assert build_parser().parse_args(["lightgbm"]).features == "v1"
+    assert build_parser().parse_args(["lightgbm", "--features", "v2"]).features == "v2"
+    with pytest.raises(SystemExit):
+        build_parser().parse_args(["lightgbm", "--features", "v3"])
+
+
 def git(folder, *args):
     subprocess.run(["git", *args], cwd=folder, check=True, capture_output=True)
 
@@ -153,6 +167,39 @@ def test_end_to_end_on_a_sample(uri, data_dir, capsys):
     assert (
         "score_threshold_clean_all_rows" in runs["business-rule-sample__all-features"].data.params
     )
+
+
+def test_v2_reads_its_own_file_and_names_the_run(uri, data_dir, tmp_path, capsys):
+    processed = tmp_path / "data" / "processed"
+    synthetic_train().assign(NEW_FEATURE=1.0).to_parquet(processed / "train_v2.parquet")
+    (processed / "train.parquet").unlink()
+    args = ["lightgbm", "--features", "v2", "--stage", "features", "--sample", "300"]
+    assert main([*args, "--tracking-uri", uri]) == 0
+    client = mlflow.MlflowClient(uri)
+    (run,) = client.search_runs([client.get_experiment_by_name("credit-scoring").experiment_id])
+    assert run.info.run_name == "lightgbm-sample__features-v2"
+    assert run.data.tags["feature_set"] == "features-v2"
+    assert run.data.tags["stage"] == "features"
+    (logged,) = run.inputs.dataset_inputs
+    assert logged.dataset.name == "train_v2.parquet-sample-300"
+    assert int(run.data.params["n_features"]) == len(synthetic_train().columns) - 3 + 1
+
+
+def test_only_lightgbm_runs_log_the_gain_per_feature(uri, data_dir):
+    main(["lightgbm", "logreg-C0.1", "--sample", "300", "--tracking-uri", uri])
+    client = mlflow.MlflowClient(uri)
+    runs = {
+        r.info.run_name: r
+        for r in client.search_runs([client.get_experiment_by_name("credit-scoring").experiment_id])
+    }
+    lightgbm = {
+        a.path for a in client.list_artifacts(runs["lightgbm-sample__all-features"].info.run_id)
+    }
+    logreg = {
+        a.path for a in client.list_artifacts(runs["logreg-C0.1-sample__all-features"].info.run_id)
+    }
+    assert "feature_importance_gain.csv" in lightgbm
+    assert "feature_importance_gain.csv" not in logreg
 
 
 def test_stage_override_and_dirty_warning(uri, data_dir, capsys, monkeypatch):

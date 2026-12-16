@@ -20,10 +20,16 @@ from sklearn.metrics import ConfusionMatrixDisplay, RocCurveDisplay
 
 from oc_p06_credit_scoring_mlops.config import PROJECT_ROOT, SEED, tracking_uri
 from oc_p06_credit_scoring_mlops.cost import FALSE_NEGATIVE_WEIGHT, FALSE_POSITIVE_WEIGHT
-from oc_p06_credit_scoring_mlops.evaluation import OofResult, cross_validate_oof, summarize
+from oc_p06_credit_scoring_mlops.evaluation import (
+    OofResult,
+    cross_validate_oof,
+    mean_importance,
+    summarize,
+)
 
 EXPERIMENT = "credit-scoring"
 OOF_ARTIFACT = "oof_proba.npy"
+IMPORTANCE_ARTIFACT = "feature_importance_gain.csv"
 REQUIRED_TAGS = ("model_family", "feature_set", "imbalance_handling", "data_scope", "stage")
 
 
@@ -149,13 +155,16 @@ def run_model(
     dataset: PandasDataset | None = None,
     uri: str | None = None,
     on_fold: Callable[[int, int, float, float], None] | None = None,
+    importance: Callable[[BaseEstimator], pd.Series] | None = None,
 ) -> RunOutcome:
     """Run a model inside one MLflow run, so that its duration covers the cross-validation."""
     with _open_run(name, description, tags, uri) as run:
         if dataset is not None:
             mlflow.log_input(dataset, context="development")
         start = time.perf_counter()
-        result = cross_validate_oof(estimator, X, y, collect=collect, on_fold=on_fold)
+        result = cross_validate_oof(
+            estimator, X, y, collect=collect, on_fold=on_fold, importance=importance
+        )
         metrics = summarize(y, result, threshold)
         wall = time.perf_counter() - start
         memory = peak_memory_gb()
@@ -165,6 +174,9 @@ def run_model(
             metrics[f"{key}_mean"] = float(sum(values) / len(values))
             logged[f"{key}_per_fold"] = ",".join(f"{value:g}" for value in values)
         _log_outcome(logged, metrics, y, result.proba, X.shape[1])
+        if result.importances:
+            table = mean_importance(result.importances).to_csv(float_format="%.6g")
+            mlflow.log_text(table, IMPORTANCE_ARTIFACT)
     return RunOutcome(run.info.run_id, metrics, result, wall, memory)
 
 

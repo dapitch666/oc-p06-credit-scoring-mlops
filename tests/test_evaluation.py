@@ -8,6 +8,7 @@ from sklearn.linear_model import LogisticRegression
 from oc_p06_credit_scoring_mlops.evaluation import (
     cross_validate_oof,
     development_rows,
+    mean_importance,
     stratified_sample,
     summarize,
 )
@@ -203,3 +204,36 @@ def test_on_fold_gets_one_call_per_fold():
     )
     assert [call[:2] for call in calls] == [(n, 5) for n in range(1, 6)]
     assert all(0 <= call[3] <= 1 for call in calls)
+
+
+def test_importance_is_read_once_per_fold_from_the_fitted_model():
+    X, y = development_rows(make_train())
+    seen = []
+
+    def importance(model):
+        seen.append(model)
+        return pd.Series({"ROW_ID": 1.0, "AMOUNT": 3.0})
+
+    result = cross_validate_oof(Spy(), X, y, importance=importance)
+    assert len(result.importances) == 5
+    assert len({id(model) for model in seen}) == 5
+    assert cross_validate_oof(Spy(), X, y).importances == []
+
+
+def test_mean_importance_averages_the_folds_and_sorts():
+    folds = [
+        pd.Series({"a": 1.0, "b": 3.0}),
+        pd.Series({"a": 3.0, "b": 5.0, "c": 6.0}),
+    ]
+    result = mean_importance(folds)
+    assert result.index.tolist() == ["b", "c", "a"]
+    assert result.loc["b", "gain_mean"] == 4
+    # A feature never used in a fold counts as zero gain there.
+    assert result.loc["c", "gain_mean"] == 3
+    assert result.loc["c", "folds_used"] == 1
+    assert result["gain_share"].sum() == pytest.approx(1)
+
+
+def test_mean_importance_needs_at_least_one_fold():
+    with pytest.raises(ValueError, match="no importance"):
+        mean_importance([])

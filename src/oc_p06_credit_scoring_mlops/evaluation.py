@@ -36,6 +36,7 @@ class OofResult:
     train_auc: list[float]
     validation_auc: list[float]
     extras: dict[str, list[float]] = field(default_factory=dict)
+    importances: list[pd.Series] = field(default_factory=list)
 
 
 def development_rows(train: pd.DataFrame) -> tuple[pd.DataFrame, pd.Series]:
@@ -79,10 +80,12 @@ def cross_validate_oof(
     seed: int = SEED,
     collect: Callable[[BaseEstimator], dict[str, float]] | None = None,
     on_fold: Callable[[int, int, float, float], None] | None = None,
+    importance: Callable[[BaseEstimator], pd.Series] | None = None,
 ) -> OofResult:
     """Fit a fresh clone per stratified fold and return the out-of-fold probabilities.
 
     collect reads values from each fitted model, such as a number of trees, once per fold.
+    importance reads one value per feature from each fitted model, such as the gain.
     on_fold is called after each fold with its number, the number of folds, the fit time in
     seconds and the validation AUC.
     """
@@ -92,6 +95,7 @@ def cross_validate_oof(
     folds = np.full(len(X), -1, dtype=np.int8)
     seconds, train_auc, validation_auc = [], [], []
     extras: dict[str, list[float]] = {}
+    importances: list[pd.Series] = []
     splitter = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=seed)
     for number, (fit_rows, validation_rows) in enumerate(splitter.split(X, y)):
         model = clone(estimator)
@@ -106,9 +110,29 @@ def cross_validate_oof(
         validation_auc.append(roc_auc_score(y.iloc[validation_rows], proba[validation_rows]))
         for key, value in (collect(model) if collect else {}).items():
             extras.setdefault(key, []).append(float(value))
+        if importance:
+            importances.append(importance(model))
         if on_fold:
             on_fold(number + 1, n_splits, seconds[-1], validation_auc[-1])
-    return OofResult(proba, folds, seconds, train_auc, validation_auc, extras)
+    return OofResult(proba, folds, seconds, train_auc, validation_auc, extras, importances)
+
+
+def mean_importance(importances: list[pd.Series]) -> pd.DataFrame:
+    """Return the gain of each feature averaged over the folds, the largest first."""
+    if not importances:
+        raise ValueError("no importance to average")
+    table = pd.concat(importances, axis=1).fillna(0)
+    mean = table.mean(axis=1)
+    result = pd.DataFrame(
+        {
+            "gain_mean": mean,
+            "gain_std": table.std(axis=1, ddof=0),
+            "gain_share": mean / mean.sum() if mean.sum() > 0 else mean,
+            "folds_used": (table > 0).sum(axis=1),
+        }
+    )
+    result.index.name = "feature"
+    return result.sort_values("gain_mean", ascending=False)
 
 
 def _crossfit_cost(y: np.ndarray, result: OofResult) -> float:

@@ -408,16 +408,20 @@ def _aggregate_rows(
     return result
 
 
-def bureau_features(bureau: pd.DataFrame, balance: pd.DataFrame) -> pd.DataFrame:
-    """Aggregate bureau credits per client; debt totals are net of credit card credit balances."""
+def clean_credits(bureau: pd.DataFrame, balance: pd.DataFrame) -> pd.DataFrame:
+    """Drop credits updated after the application, clean the day columns and add the balance."""
     # Rows updated after the application hold information that was not available then.
     credits = bureau[~(bureau["DAYS_CREDIT_UPDATE"] > 0)].copy()
     for column in CLEANED_BUREAU_DAYS:
         credits[column] = (
             credits[column].astype("float32").mask(credits[column] < OLDEST_BUREAU_DAY)
         )
-    credits = credits.join(balance, on="SK_ID_BUREAU")
+    return credits.join(balance, on="SK_ID_BUREAU")
 
+
+def bureau_features(bureau: pd.DataFrame, balance: pd.DataFrame) -> pd.DataFrame:
+    """Aggregate bureau credits per client; debt totals are net of credit card credit balances."""
+    credits = clean_credits(bureau, balance)
     clients = pd.Index(credits["SK_ID_CURR"].unique(), name="SK_ID_CURR").sort_values()
     active = credits[credits["CREDIT_ACTIVE"] == "Active"]
     closed = credits[credits["CREDIT_ACTIVE"] == "Closed"]
@@ -582,8 +586,8 @@ def pos_cash_features(pos: pd.DataFrame) -> pd.DataFrame:
     return pd.concat([pd.DataFrame(others, index=clients), shares, delays], axis=1)
 
 
-def installments_features(payments: pd.DataFrame) -> pd.DataFrame:
-    """Aggregate per client, after adding up the payments of each installment."""
+def collapse_installments(payments: pd.DataFrame) -> pd.DataFrame:
+    """Return one row per installment, with its payments added up and its lateness."""
     grouped = payments.groupby(list(INSTALLMENT_KEY), sort=False)
     rows = pd.DataFrame(
         {
@@ -600,7 +604,12 @@ def installments_features(payments: pd.DataFrame) -> pd.DataFrame:
     rows["PAID_SHARE"] = safe_ratio(rows["AMT_PAID"], rows["AMT_DUE"])
     # An overpayment must not offset what is unpaid on another installment.
     rows["SHORTFALL"] = (rows["AMT_DUE"] - rows["AMT_PAID"]).clip(lower=0)
+    return rows
 
+
+def installments_features(payments: pd.DataFrame) -> pd.DataFrame:
+    """Aggregate per client, after adding up the payments of each installment."""
+    rows = collapse_installments(payments)
     clients = pd.Index(rows["SK_ID_CURR"].unique(), name="SK_ID_CURR").sort_values()
     aggregates = _aggregate_rows(rows, "INSTAL_", "INSTAL_COUNT", INSTALLMENT_AGGREGATIONS, clients)
 
