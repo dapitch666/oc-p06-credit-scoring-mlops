@@ -45,10 +45,12 @@ def test_unknown_model_exits_with_the_valid_names(capsys):
 
 def test_registry_is_consistent():
     assert list(REGISTRY) == list(dict.fromkeys(REGISTRY))
-    assert set(GROUPS["all"]) == set(GROUPS["references"]) | set(GROUPS["baselines"])
+    assert set(GROUPS["all"]) == set(REGISTRY)
+    assert set(GROUPS["comparison"]) <= set(REGISTRY)
+    assert len(GROUPS["comparison"]) == 6
     for name, config in REGISTRY.items():
         assert config.name == name
-        assert config.stage in {"reference", "baseline"}
+        assert config.stage in {"reference", "baseline", "comparison"}
         assert hasattr(config.build(), "fit")
         assert dict(config.params) == dict(REGISTRY[name].params)
     assert REGISTRY["logreg-C0.1-balanced"].params["class_weight"] == "balanced"
@@ -60,7 +62,7 @@ def test_registry_is_consistent():
 def test_resolve_models_expands_groups_without_repeats():
     names = [c.name for c in resolve_models(["references", "dummy-prior", "lightgbm"])]
     assert names == ["dummy-prior", "business-rule", "lightgbm"]
-    assert len(resolve_models(["all"])) == 6
+    assert len(resolve_models(["all"])) == 10
     with pytest.raises(ValueError, match="unknown"):
         resolve_models(["nope"])
 
@@ -93,10 +95,13 @@ def test_top_n_names_the_run_and_the_feature_tag():
         build_parser().parse_args(["lightgbm", "--top-n", "0"])
 
 
-def test_top_n_refuses_models_without_a_gain(capsys):
-    with pytest.raises(SystemExit):
-        main(["logreg-C0.1", "--top-n", "5"])
-    assert "LightGBM" in capsys.readouterr().err
+def test_every_new_model_logs_its_thread_count():
+    for name in ("random-forest", "hist-gradient-boosting", "xgboost", "catboost", "lightgbm"):
+        assert REGISTRY[name].params["threads"] >= 1
+    assert REGISTRY["random-forest"].params["threads"] == train.THREADS
+    assert REGISTRY["catboost"].build().named_steps["model"].thread_count == train.THREADS
+    assert REGISTRY["xgboost"].build().named_steps["model"].n_jobs == train.THREADS
+    assert REGISTRY["random-forest"].build().named_steps["model"].n_jobs == train.THREADS
 
 
 def git(folder, *args):
@@ -160,7 +165,7 @@ def test_end_to_end_on_a_sample(uri, data_dir, capsys):
     code = main(["all", "--sample", "300", "--tracking-uri", uri])
     assert code == 0
     out = capsys.readouterr().out
-    assert "[6/6] lightgbm-balanced-sample__all-features" in out
+    assert "[10/10] catboost-sample__all-features" in out
     assert "fold 5/5" in out
     client = mlflow.MlflowClient(uri)
     experiment = client.get_experiment_by_name("credit-scoring")
@@ -215,6 +220,17 @@ def test_only_lightgbm_runs_log_the_gain_per_feature(uri, data_dir):
     }
     assert "feature_importance_gain.csv" in lightgbm
     assert "feature_importance_gain.csv" not in logreg
+
+
+def test_top_n_accepts_models_without_a_gain(uri, data_dir, monkeypatch):
+    ranking = pd.DataFrame({"gain_mean": [3.0, 2.0]}, index=["AMOUNT", "KIND"])
+    monkeypatch.setattr(train, "ranking_for", lambda features, uri=None: ("rank123", ranking))
+    args = ["xgboost", "--top-n", "2", "--stage", "comparison", "--sample", "300"]
+    assert main([*args, "--tracking-uri", uri]) == 0
+    client = mlflow.MlflowClient(uri)
+    (run,) = client.search_runs([client.get_experiment_by_name("credit-scoring").experiment_id])
+    assert run.data.params["n_features"] == "2"
+    assert run.data.params["threads"] == str(train.THREADS)
 
 
 def test_top_n_keeps_the_ranked_features_and_logs_the_ranking_run(uri, data_dir, monkeypatch):

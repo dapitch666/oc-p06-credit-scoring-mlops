@@ -2,6 +2,7 @@
 
 import argparse
 import logging
+import os
 import subprocess
 import sys
 import warnings
@@ -11,17 +12,22 @@ from pathlib import Path
 
 import pandas as pd
 from sklearn.base import BaseEstimator
+from sklearn.ensemble import HistGradientBoostingClassifier, RandomForestClassifier
 from sklearn.exceptions import ConvergenceWarning
 from sklearn.linear_model import LogisticRegression
 
 from oc_p06_credit_scoring_mlops.baselines import RULE_THRESHOLD, BusinessRule, make_dummy
-from oc_p06_credit_scoring_mlops.config import PROJECT_ROOT, processed_dir, tracking_uri
+from oc_p06_credit_scoring_mlops.config import PROJECT_ROOT, SEED, processed_dir, tracking_uri
 from oc_p06_credit_scoring_mlops.evaluation import (
     development_rows,
     select_top_features,
     stratified_sample,
 )
-from oc_p06_credit_scoring_mlops.models import EarlyStoppingLGBM
+from oc_p06_credit_scoring_mlops.models import (
+    EarlyStoppingCatBoost,
+    EarlyStoppingLGBM,
+    EarlyStoppingXGB,
+)
 from oc_p06_credit_scoring_mlops.preprocessing import build_pipeline
 from oc_p06_credit_scoring_mlops.tracking import (
     development_dataset,
@@ -36,6 +42,28 @@ FEATURE_SETS = {
     "v2": ("features-v2", "train_v2.parquet"),
 }
 LOGREG = {"C": 0.1, "max_iter": 300, "solver": "lbfgs"}
+# Physical cores of the development machine, set explicitly where the library takes a count.
+THREADS = 6
+# Libraries without a thread option use every logical core through OpenMP.
+OPENMP_THREADS = os.cpu_count() or 1
+RANDOM_FOREST = {
+    "n_estimators": 300,
+    "min_samples_leaf": 50,
+    "max_features": "sqrt",
+    "n_jobs": THREADS,
+    "random_state": SEED,
+}
+HIST_GRADIENT_BOOSTING = {
+    "learning_rate": 0.05,
+    "max_iter": 2000,
+    "max_leaf_nodes": 31,
+    "early_stopping": True,
+    "n_iter_no_change": 100,
+    "validation_fraction": 0.1,
+    "scoring": "roc_auc",
+    "categorical_features": "from_dtype",
+    "random_state": SEED,
+}
 log = logging.getLogger(__name__)
 
 
@@ -47,6 +75,11 @@ def n_iterations(model: BaseEstimator) -> dict[str, float]:
 def n_trees(model: BaseEstimator) -> dict[str, float]:
     """Return the number of trees kept by early stopping in a fitted LightGBM pipeline."""
     return {"n_trees": float(model.named_steps["model"].n_trees_)}
+
+
+def hist_gradient_boosting_trees(model: BaseEstimator) -> dict[str, float]:
+    """Return trees grown, including the patience trees after the best iteration."""
+    return {"n_trees": float(model.named_steps["model"].n_iter_)}
 
 
 def lightgbm_gain(model: BaseEstimator) -> pd.Series:
@@ -103,10 +136,33 @@ def _lightgbm(name: str, weight: str | None) -> ModelConfig:
         stage="baseline",
         description="LightGBM, native categories, early stopping on an inner split of the fold.",
         build=lambda: build_pipeline(EarlyStoppingLGBM(class_weight=weight), categorical="native"),
-        params={**EarlyStoppingLGBM(class_weight=weight).get_params(), "categorical": "native"},
+        params={
+            **EarlyStoppingLGBM(class_weight=weight).get_params(),
+            "categorical": "native",
+            "threads": OPENMP_THREADS,
+        },
         imbalance_handling="class_weight" if weight else "none",
         collect=n_trees,
         importance=lightgbm_gain,
+    )
+
+
+def _comparison(
+    name: str,
+    family: str,
+    description: str,
+    build: Callable[[], BaseEstimator],
+    params: Mapping[str, object],
+    collect: Callable[[BaseEstimator], dict[str, float]] | None = n_trees,
+) -> ModelConfig:
+    return ModelConfig(
+        name=name,
+        family=family,
+        stage="comparison",
+        description=description,
+        build=build,
+        params=params,
+        collect=collect,
     )
 
 
@@ -135,11 +191,52 @@ REGISTRY: dict[str, ModelConfig] = {
         _logreg("logreg-C0.1-balanced", "balanced"),
         _lightgbm("lightgbm", None),
         _lightgbm("lightgbm-balanced", "balanced"),
+        _comparison(
+            "random-forest",
+            "random-forest",
+            "Random forest, ordinal categories, missing values handled by the trees.",
+            lambda: build_pipeline(RandomForestClassifier(**RANDOM_FOREST)),
+            {**RANDOM_FOREST, "categorical": "encode", "threads": THREADS},
+            collect=None,
+        ),
+        _comparison(
+            "hist-gradient-boosting",
+            "hist-gradient-boosting",
+            "HistGradientBoosting, native categories, built-in early stopping. "
+            "The tree count includes the patience trees grown after the best iteration.",
+            lambda: build_pipeline(
+                HistGradientBoostingClassifier(**HIST_GRADIENT_BOOSTING), categorical="native"
+            ),
+            {**HIST_GRADIENT_BOOSTING, "categorical": "native", "threads": OPENMP_THREADS},
+            collect=hist_gradient_boosting_trees,
+        ),
+        _comparison(
+            "xgboost",
+            "xgboost",
+            "XGBoost, hist method, ordinal categories, early stopping on an inner split.",
+            lambda: build_pipeline(EarlyStoppingXGB()),
+            {**EarlyStoppingXGB().get_params(), "categorical": "encode", "threads": THREADS},
+        ),
+        _comparison(
+            "catboost",
+            "catboost",
+            "CatBoost, native categories, early stopping on an inner split.",
+            lambda: build_pipeline(EarlyStoppingCatBoost(), categorical="native"),
+            {**EarlyStoppingCatBoost().get_params(), "categorical": "native", "threads": THREADS},
+        ),
     )
 }
 GROUPS: dict[str, tuple[str, ...]] = {
     "references": ("dummy-prior", "business-rule"),
     "baselines": ("logreg-C0.1", "logreg-C0.1-balanced", "lightgbm", "lightgbm-balanced"),
+    "comparison": (
+        "logreg-C0.1",
+        "lightgbm",
+        "random-forest",
+        "hist-gradient-boosting",
+        "xgboost",
+        "catboost",
+    ),
     "all": tuple(REGISTRY),
 }
 
@@ -262,8 +359,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         configs = resolve_models(args.models)
     except ValueError as error:
         parser.error(str(error))
-    if args.top_n and any(config.importance is None for config in configs):
-        parser.error("--top-n needs LightGBM models, the ranking comes from their gain")
     _configure_logging()
     # The iteration counts are logged and reported below, so the warning would only clutter the log.
     warnings.filterwarnings("ignore", category=ConvergenceWarning)
