@@ -13,7 +13,9 @@ from oc_p06_credit_scoring_mlops.tracking import (
     REQUIRED_TAGS,
     assert_same_dataset,
     development_dataset,
+    latest_clean_run_id,
     latest_runs,
+    load_importance,
     load_oof_proba,
     log_run,
     run_model,
@@ -210,3 +212,46 @@ def test_on_fold_is_reported_by_run_model(uri):
     )
     assert [call[0] for call in calls] == [1, 2, 3, 4, 5]
     assert all(call[1] == 5 and call[2] >= 0 for call in calls)
+
+
+def test_latest_clean_run_and_its_importance(uri):
+    y = pd.Series([0, 0, 0, 0, 1] * 20)
+    X = pd.DataFrame({"a": np.arange(100.0)})
+
+    def run(dirty, gain):
+        tags = {**TAGS, "data_scope": "full", "git_dirty": dirty}
+        return run_model(
+            "demo",
+            "d",
+            tags,
+            DummyClassifier(),
+            X,
+            y,
+            uri=uri,
+            importance=lambda model: pd.Series({"a": gain}),
+        ).run_id
+
+    clean = run("false", 2.0)
+    run("true", 5.0)
+    assert latest_clean_run_id("demo", uri=uri) == clean
+    table = load_importance(clean, uri)
+    assert table.index.tolist() == ["a"]
+    assert table.loc["a", "gain_mean"] == 2
+
+
+def test_no_clean_run_raises(uri):
+    log_run(
+        "demo",
+        "d",
+        {**TAGS, "data_scope": "full", "git_dirty": "true"},
+        {},
+        METRICS,
+        pd.Series([0, 1]),
+        np.array([0.1, 0.9]),
+        1,
+        uri,
+    )
+    with pytest.raises(ValueError, match="clean git tree"):
+        latest_clean_run_id("demo", uri=uri)
+    with pytest.raises(ValueError, match="clean git tree"):
+        latest_clean_run_id("other", uri=uri)

@@ -1,5 +1,6 @@
 """MLflow logging of one evaluated model."""
 
+import io
 import resource
 import sys
 import tempfile
@@ -197,6 +198,33 @@ def latest_runs(
         raise ValueError(f"no finished {data_scope} run in {EXPERIMENT!r}")
     runs = runs[runs["tags.stage"].isin(list(stages))]
     return runs.drop_duplicates("tags.mlflow.runName").set_index("tags.mlflow.runName")
+
+
+def latest_clean_run_id(name: str, data_scope: str = "full", uri: str | None = None) -> str:
+    """Return the id of the latest finished run of that name made from a clean git tree."""
+    mlflow.set_tracking_uri(uri or tracking_uri())
+    experiment = mlflow.get_experiment_by_name(EXPERIMENT)
+    if experiment is None:
+        raise ValueError(f"experiment {EXPERIMENT!r} not found")
+    runs = mlflow.search_runs(
+        [experiment.experiment_id],
+        filter_string=(
+            f"tags.mlflow.runName = '{name}' AND tags.data_scope = '{data_scope}' "
+            "AND tags.git_dirty = 'false' AND attributes.status = 'FINISHED'"
+        ),
+        order_by=["attributes.start_time DESC"],
+        max_results=1,
+    )
+    if runs.empty:
+        raise ValueError(f"no finished {data_scope} run {name!r} from a clean git tree")
+    return str(runs.loc[0, "run_id"])
+
+
+def load_importance(run_id: str, uri: str | None = None) -> pd.DataFrame:
+    """Return the gain per feature logged by a run, the largest first."""
+    mlflow.set_tracking_uri(uri or tracking_uri())
+    text = mlflow.artifacts.load_text(f"runs:/{run_id}/{IMPORTANCE_ARTIFACT}")
+    return pd.read_csv(io.StringIO(text), index_col="feature")
 
 
 def assert_same_dataset(run_id: str, digest: str, uri: str | None = None) -> None:

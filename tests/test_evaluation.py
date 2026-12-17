@@ -9,6 +9,7 @@ from oc_p06_credit_scoring_mlops.evaluation import (
     cross_validate_oof,
     development_rows,
     mean_importance,
+    select_top_features,
     stratified_sample,
     summarize,
 )
@@ -237,3 +238,19 @@ def test_mean_importance_averages_the_folds_and_sorts():
 def test_mean_importance_needs_at_least_one_fold():
     with pytest.raises(ValueError, match="no importance"):
         mean_importance([])
+
+
+def test_top_features_keep_the_best_ranked_in_the_column_order_of_x():
+    X = pd.DataFrame({"a": [1], "b": [2], "c": [3], "d": [4]})
+    ranking = pd.DataFrame({"gain_mean": [9, 7, 5]}, index=["c", "a", "d"])
+    assert list(select_top_features(X, ranking, 2).columns) == ["a", "c"]
+    assert list(select_top_features(X, ranking, 10).columns) == ["a", "c", "d"]
+
+
+def test_top_features_reject_a_bad_count_and_an_unknown_feature():
+    X = pd.DataFrame({"a": [1], "b": [2]})
+    ranking = pd.DataFrame({"gain_mean": [2, 1]}, index=["a", "zzz"])
+    with pytest.raises(ValueError, match="positive"):
+        select_top_features(X, ranking, 0)
+    with pytest.raises(ValueError, match="zzz"):
+        select_top_features(X, ranking, 2)

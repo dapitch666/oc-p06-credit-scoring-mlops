@@ -84,6 +84,21 @@ def test_features_option_defaults_to_v1_and_rejects_unknown_sets():
         build_parser().parse_args(["lightgbm", "--features", "v3"])
 
 
+def test_top_n_names_the_run_and_the_feature_tag():
+    assert run_name("lightgbm", features="v2", top_n=50) == "lightgbm__features-v2-top50"
+    assert run_name("lightgbm", 300, "v2", 100) == "lightgbm-sample__features-v2-top100"
+    assert build_parser().parse_args(["lightgbm", "--top-n", "50"]).top_n == 50
+    assert build_parser().parse_args(["lightgbm"]).top_n is None
+    with pytest.raises(SystemExit):
+        build_parser().parse_args(["lightgbm", "--top-n", "0"])
+
+
+def test_top_n_refuses_models_without_a_gain(capsys):
+    with pytest.raises(SystemExit):
+        main(["logreg-C0.1", "--top-n", "5"])
+    assert "LightGBM" in capsys.readouterr().err
+
+
 def git(folder, *args):
     subprocess.run(["git", *args], cwd=folder, check=True, capture_output=True)
 
@@ -200,6 +215,24 @@ def test_only_lightgbm_runs_log_the_gain_per_feature(uri, data_dir):
     }
     assert "feature_importance_gain.csv" in lightgbm
     assert "feature_importance_gain.csv" not in logreg
+
+
+def test_top_n_keeps_the_ranked_features_and_logs_the_ranking_run(uri, data_dir, monkeypatch):
+    ranking = pd.DataFrame({"gain_mean": [3.0, 2.0, 1.0]}, index=["AMOUNT", "KIND", "NOPE"])
+    monkeypatch.setattr(train, "ranking_for", lambda features, uri=None: ("rank123", ranking))
+    with pytest.raises(ValueError, match="NOPE"):
+        main(["lightgbm", "--top-n", "3", "--sample", "300", "--tracking-uri", uri])
+    args = ["lightgbm", "--top-n", "2", "--stage", "selection", "--sample", "300"]
+    assert main([*args, "--tracking-uri", uri]) == 0
+    client = mlflow.MlflowClient(uri)
+    (run,) = client.search_runs([client.get_experiment_by_name("credit-scoring").experiment_id])
+    assert run.info.run_name == "lightgbm-sample__all-features-top2"
+    assert run.data.tags["feature_set"] == "all-features-top2"
+    assert run.data.params["n_features"] == "2"
+    assert run.data.params["ranking_run_id"] == "rank123"
+    assert run.data.params["top_n"] == "2"
+    (logged,) = run.inputs.dataset_inputs
+    assert logged.dataset.name == "train.parquet-top2-sample-300"
 
 
 def test_stage_override_and_dirty_warning(uri, data_dir, capsys, monkeypatch):

@@ -16,10 +16,19 @@ from sklearn.linear_model import LogisticRegression
 
 from oc_p06_credit_scoring_mlops.baselines import RULE_THRESHOLD, BusinessRule, make_dummy
 from oc_p06_credit_scoring_mlops.config import PROJECT_ROOT, processed_dir, tracking_uri
-from oc_p06_credit_scoring_mlops.evaluation import development_rows, stratified_sample
+from oc_p06_credit_scoring_mlops.evaluation import (
+    development_rows,
+    select_top_features,
+    stratified_sample,
+)
 from oc_p06_credit_scoring_mlops.models import EarlyStoppingLGBM
 from oc_p06_credit_scoring_mlops.preprocessing import build_pipeline
-from oc_p06_credit_scoring_mlops.tracking import development_dataset, run_model
+from oc_p06_credit_scoring_mlops.tracking import (
+    development_dataset,
+    latest_clean_run_id,
+    load_importance,
+    run_model,
+)
 
 # Feature set key: the tag and run name suffix, then the file read from the processed folder.
 FEATURE_SETS = {
@@ -135,9 +144,22 @@ GROUPS: dict[str, tuple[str, ...]] = {
 }
 
 
-def run_name(name: str, sample: int | None = None, features: str = "v1") -> str:
+def feature_tag(features: str = "v1", top_n: int | None = None) -> str:
+    """Return the feature set tag, with the number of kept features when a top is selected."""
+    return FEATURE_SETS[features][0] + (f"-top{top_n}" if top_n else "")
+
+
+def run_name(
+    name: str, sample: int | None = None, features: str = "v1", top_n: int | None = None
+) -> str:
     """Return the MLflow run name of a model, with a suffix when it runs on a sample."""
-    return f"{name}{'-sample' if sample else ''}__{FEATURE_SETS[features][0]}"
+    return f"{name}{'-sample' if sample else ''}__{feature_tag(features, top_n)}"
+
+
+def ranking_for(features: str, uri: str | None = None) -> tuple[str, pd.DataFrame]:
+    """Return the id and the gain ranking of the clean full LightGBM run on a feature set."""
+    run_id = latest_clean_run_id(run_name("lightgbm", None, features), uri=uri)
+    return run_id, load_importance(run_id, uri)
 
 
 def resolve_models(selection: Sequence[str]) -> list[ModelConfig]:
@@ -206,6 +228,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--features", choices=list(FEATURE_SETS), default="v1", help="feature set, default: v1"
     )
+    parser.add_argument(
+        "--top-n",
+        type=_positive,
+        help="keep the N best features by gain of the clean full LightGBM run on the feature set",
+    )
     parser.add_argument("--dry-run", action="store_true", help="print the plan and log nothing")
     parser.add_argument("--tracking-uri", help="MLflow tracking URI, default: MLFLOW_TRACKING_URI")
     return parser
@@ -235,6 +262,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         configs = resolve_models(args.models)
     except ValueError as error:
         parser.error(str(error))
+    if args.top_n and any(config.importance is None for config in configs):
+        parser.error("--top-n needs LightGBM models, the ranking comes from their gain")
     _configure_logging()
     # The iteration counts are logged and reported below, so the warning would only clutter the log.
     warnings.filterwarnings("ignore", category=ConvergenceWarning)
@@ -247,7 +276,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         log.warning("the working tree has uncommitted or untracked files")
     for config in configs:
         stage = args.stage or config.stage
-        name = run_name(config.name, args.sample, args.features)
+        name = run_name(config.name, args.sample, args.features, args.top_n)
         log.info("plan: %s, stage=%s, data=%s", name, stage, scope)
     if args.dry_run:
         log.info("dry run: nothing was read or logged")
@@ -257,9 +286,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     log.info("reading the development rows from %s", source)
     X, y = development_rows(pd.read_parquet(source))
     dataset_name = None
+    ranking_run_id = None
+    if args.top_n:
+        ranking_run_id, ranking = ranking_for(args.features, uri)
+        X = select_top_features(X, ranking, args.top_n)
+        dataset_name = f"{source.name}-top{args.top_n}"
+        log.info("kept the %d best features of run %s", X.shape[1], ranking_run_id)
     if args.sample:
         X, y = stratified_sample(X, y, args.sample)
-        dataset_name = f"{source.name}-sample-{args.sample}"
+        dataset_name = f"{dataset_name or source.name}-sample-{args.sample}"
     dataset = development_dataset(X, y, source, name=dataset_name)
     log.info("%s rows, %s columns, default rate %.1f%%", f"{len(X):,}", X.shape[1], 100 * y.mean())
 
@@ -268,11 +303,11 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     for position, config in enumerate(configs, start=1):
         stage = args.stage or config.stage
-        name = run_name(config.name, args.sample, args.features)
+        name = run_name(config.name, args.sample, args.features, args.top_n)
         log.info("[%d/%d] %s", position, len(configs), name)
         tags = {
             "model_family": config.family,
-            "feature_set": FEATURE_SETS[args.features][0],
+            "feature_set": feature_tag(args.features, args.top_n),
             "imbalance_handling": config.imbalance_handling,
             "data_scope": scope,
             "stage": stage,
@@ -280,6 +315,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             "git_dirty": _format_dirty(dirty),
         }
         params = {**config.params, **(config.describe(X, y) if config.describe else {})}
+        if args.top_n:
+            params |= {"top_n": args.top_n, "ranking_run_id": ranking_run_id}
         outcome = run_model(
             name,
             config.description,

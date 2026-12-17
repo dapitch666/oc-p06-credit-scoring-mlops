@@ -63,6 +63,17 @@ def stratified_sample(
     return X.iloc[kept].reset_index(drop=True), y.iloc[kept].reset_index(drop=True)
 
 
+def select_top_features(X: pd.DataFrame, ranking: pd.DataFrame, n: int) -> pd.DataFrame:
+    """Keep the n best-ranked features of X, in the column order of X."""
+    if n <= 0:
+        raise ValueError("n must be positive")
+    top = ranking.index[:n]
+    missing = top.difference(X.columns)
+    if len(missing):
+        raise ValueError(f"the ranking names columns absent from X: {list(missing)[:5]}")
+    return X[[column for column in X.columns if column in set(top)]]
+
+
 def fold_ids(y: pd.Series, n_splits: int = N_SPLITS, seed: int = SEED) -> np.ndarray:
     """Return the validation fold of each row, as cross_validate_oof assigns it."""
     folds = np.empty(len(y), dtype=np.int8)
