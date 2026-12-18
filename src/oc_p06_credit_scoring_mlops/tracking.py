@@ -5,6 +5,7 @@ import resource
 import sys
 import tempfile
 import time
+import warnings
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -15,9 +16,12 @@ import mlflow.data
 import numpy as np
 import pandas as pd
 from matplotlib.figure import Figure
+from mlflow.data.dataset_source import DatasetSource
+from mlflow.data.dataset_source_registry import get_registered_sources
 from mlflow.data.pandas_dataset import PandasDataset
 from sklearn.base import BaseEstimator
 from sklearn.metrics import ConfusionMatrixDisplay, RocCurveDisplay
+from sqlalchemy.exc import SADeprecationWarning
 
 from oc_p06_credit_scoring_mlops.config import PROJECT_ROOT, SEED, tracking_uri
 from oc_p06_credit_scoring_mlops.cost import FALSE_NEGATIVE_WEIGHT, FALSE_POSITIVE_WEIGHT
@@ -32,6 +36,25 @@ EXPERIMENT = "credit-scoring"
 OOF_ARTIFACT = "oof_proba.npy"
 IMPORTANCE_ARTIFACT = "feature_importance_gain.csv"
 REQUIRED_TAGS = ("model_family", "feature_set", "imbalance_handling", "data_scope", "stage")
+
+
+def quiet_library_warnings() -> None:
+    """Hide the library warnings we cannot fix. Keep in step with pyproject.toml."""
+    # The integer hint comes from the development frame. Casting it would change the digest.
+    warnings.filterwarnings(
+        "ignore", "Hint: Inferred schema contains integer column", UserWarning, "mlflow.types.utils"
+    )
+    # MLflow compares the columns of a DataFrame input example with a range.
+    warnings.filterwarnings(
+        "ignore", "Operation with range is deprecated", Warning, "mlflow.models.utils"
+    )
+    # The MLflow SQLite store uses a loader strategy that SQLAlchemy deprecated.
+    warnings.filterwarnings(
+        "ignore",
+        "The ``noload`` loader strategy is deprecated",
+        SADeprecationWarning,
+        "mlflow.store.tracking.sqlalchemy_store",
+    )
 
 
 def _roc_figure(y: np.ndarray, proba: np.ndarray) -> Figure:
@@ -121,8 +144,20 @@ def development_dataset(
         recorded = Path(path.name)
     frame = X.assign(TARGET=y.to_numpy())
     return mlflow.data.from_pandas(
-        frame, source=str(recorded), targets="TARGET", name=name or path.name
+        frame, source=_local_source(str(recorded)), targets="TARGET", name=name or path.name
     )
+
+
+def _local_source(path: str) -> DatasetSource | str:
+    """Return the local source of a path, built here because MLflow lists that source twice.
+
+    A string source goes through the registry, which finds two matches and warns. The class is
+    not importable by name, so it is taken from the registry.
+    """
+    for source in get_registered_sources():
+        if source._get_source_type() == "local":
+            return source(path)
+    return path
 
 
 @dataclass(frozen=True)

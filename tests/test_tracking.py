@@ -1,5 +1,6 @@
 import json
 import time
+import warnings
 
 import mlflow
 import numpy as np
@@ -281,3 +282,33 @@ def test_no_clean_run_raises(uri):
         latest_clean_run_id("demo", uri=uri)
     with pytest.raises(ValueError, match="clean git tree"):
         latest_clean_run_id("other", uri=uri)
+
+
+def test_the_development_dataset_source_raises_no_warning(tmp_path, monkeypatch):
+    monkeypatch.setattr(tracking, "PROJECT_ROOT", tmp_path)
+    X, y = small_data()
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        dataset = development_dataset(X, y, tmp_path / "data" / "train.parquet")
+    assert dataset.source.to_dict() == {"uri": "data/train.parquet"}
+
+
+def test_quiet_library_warnings_hides_only_the_known_ones():
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        tracking.quiet_library_warnings()
+        for text, category, module in (
+            (
+                "Hint: Inferred schema contains integer column(s).",
+                UserWarning,
+                "mlflow.types.utils",
+            ),
+            ("Operation with range is deprecated.", Warning, "mlflow.models.utils"),
+            ("Hint: Inferred schema contains integer column(s).", UserWarning, "elsewhere"),
+            ("Another hint.", UserWarning, "mlflow.types.utils"),
+        ):
+            warnings.warn_explicit(text, category, "file.py", 1, module=module)
+    assert [str(item.message) for item in caught] == [
+        "Hint: Inferred schema contains integer column(s).",
+        "Another hint.",
+    ]

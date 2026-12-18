@@ -33,6 +33,7 @@ from oc_p06_credit_scoring_mlops.tracking import (
     development_dataset,
     latest_clean_run_id,
     load_importance,
+    quiet_library_warnings,
     run_model,
 )
 
@@ -360,6 +361,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     except ValueError as error:
         parser.error(str(error))
     _configure_logging()
+    quiet_library_warnings()
     # The iteration counts are logged and reported below, so the warning would only clutter the log.
     warnings.filterwarnings("ignore", category=ConvergenceWarning)
 

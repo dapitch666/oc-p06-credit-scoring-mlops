@@ -45,3 +45,15 @@ select = ["E", "F", "I", "UP", "B"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-ra"
+filterwarnings = [
+    # Our own code must not rely on deprecated behavior.
+    "error::DeprecationWarning:oc_p06_credit_scoring_mlops",
+    "error::FutureWarning:oc_p06_credit_scoring_mlops",
+    # Keep the next three in step with quiet_library_warnings() in tracking.py.
+    # The integer hint comes from the development frame. Casting it would change the dataset digest.
+    "ignore:Hint. Inferred schema contains integer column:UserWarning:mlflow.types.utils",
+    # MLflow compares the columns of a DataFrame input example with a range.
+    "ignore:Operation with range is deprecated:Warning:mlflow.models.utils",
+    # The MLflow SQLite store uses a loader strategy that SQLAlchemy deprecated.
+    "ignore:The ``noload`` loader strategy is deprecated:sqlalchemy.exc.SADeprecationWarning:mlflow.store.tracking.sqlalchemy_store",
+]

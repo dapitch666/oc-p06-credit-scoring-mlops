@@ -34,6 +34,7 @@ from oc_p06_credit_scoring_mlops.tracking import (
     assert_same_dataset,
     development_dataset,
     latest_clean_run_id,
+    quiet_library_warnings,
 )
 from oc_p06_credit_scoring_mlops.train import (
     FEATURE_SETS,
@@ -390,6 +391,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     """Run or resume the study, confirm its best trials and return the exit code."""
     args = build_parser().parse_args(argv)
     _configure_logging()
+    quiet_library_warnings()
     stem = run_name("lightgbm-tuning", args.sample, FEATURES, TOP_N)
     path = tuning_dir() / f"{stem}.db"
     scope = "sample" if args.sample else "full"

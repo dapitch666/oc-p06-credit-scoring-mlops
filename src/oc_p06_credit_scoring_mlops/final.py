@@ -49,6 +49,7 @@ from oc_p06_credit_scoring_mlops.tracking import (
     development_dataset,
     latest_clean_run_id,
     load_importance,
+    quiet_library_warnings,
 )
 from oc_p06_credit_scoring_mlops.train import FEATURE_SETS, git_state, n_trees, run_name
 from oc_p06_credit_scoring_mlops.tuning import FEATURES, TOP_N, build_estimator
@@ -239,6 +240,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.sample is not None and args.sample <= 0:
         build_parser().error("--sample must be a positive integer")
     _configure_logging()
+    quiet_library_warnings()
     scope = "sample" if args.sample else "full"
     commit, dirty = git_state()
     uri = args.tracking_uri or tracking_uri()
