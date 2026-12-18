@@ -48,6 +48,15 @@ def development_rows(train: pd.DataFrame) -> tuple[pd.DataFrame, pd.Series]:
     return development.drop(columns=list(NON_FEATURES)), development["TARGET"].astype("int8")
 
 
+def holdout_rows(train: pd.DataFrame) -> tuple[pd.DataFrame, pd.Series]:
+    """Return the features and target of the holdout set."""
+    missing = [column for column in NON_FEATURES if column not in train]
+    if missing:
+        raise ValueError(f"train table lacks the columns {missing}")
+    holdout = train[train["IS_HOLDOUT"].astype(bool)].reset_index(drop=True)
+    return holdout.drop(columns=list(NON_FEATURES)), holdout["TARGET"].astype("int8")
+
+
 def stratified_sample(
     X: pd.DataFrame, y: pd.Series, n: int, seed: int = SEED
 ) -> tuple[pd.DataFrame, pd.Series]:

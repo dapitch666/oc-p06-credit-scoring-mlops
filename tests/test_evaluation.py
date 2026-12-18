@@ -8,6 +8,7 @@ from sklearn.linear_model import LogisticRegression
 from oc_p06_credit_scoring_mlops.evaluation import (
     cross_validate_oof,
     development_rows,
+    holdout_rows,
     mean_importance,
     select_top_features,
     stratified_sample,
@@ -285,3 +286,17 @@ def test_the_fold_seed_changes_the_folds():
     one = cross_validate_oof(DummyClassifier(), X, y, seed=1).folds
     two = cross_validate_oof(DummyClassifier(), X, y, seed=2).folds
     assert (one != two).any()
+
+
+def test_holdout_rows_returns_only_the_flagged_rows():
+    train = make_train()
+    X, y = holdout_rows(train)
+    development, _ = development_rows(train)
+    assert len(X) == train["IS_HOLDOUT"].sum() == len(y)
+    assert set(X["ROW_ID"]).isdisjoint(development["ROW_ID"])
+    assert "TARGET" not in X and "IS_HOLDOUT" not in X
+
+
+def test_holdout_rows_needs_the_flag():
+    with pytest.raises(ValueError, match="IS_HOLDOUT"):
+        holdout_rows(make_train().drop(columns="IS_HOLDOUT"))
