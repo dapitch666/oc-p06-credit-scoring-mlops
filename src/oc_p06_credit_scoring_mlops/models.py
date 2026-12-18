@@ -43,6 +43,9 @@ class EarlyStoppingLGBM(ClassifierMixin, BaseEstimator):
         reg_alpha: float = 0.4,
         reg_lambda: float = 0.5,
         min_split_gain: float = 0.02,
+        min_child_samples: int = 20,
+        subsample: float = 1.0,
+        subsample_freq: int = 0,
         class_weight: str | None = None,
         validation_size: float = 0.1,
         patience: int = 100,
@@ -56,6 +59,9 @@ class EarlyStoppingLGBM(ClassifierMixin, BaseEstimator):
         self.reg_alpha = reg_alpha
         self.reg_lambda = reg_lambda
         self.min_split_gain = min_split_gain
+        self.min_child_samples = min_child_samples
+        self.subsample = subsample
+        self.subsample_freq = subsample_freq
         self.class_weight = class_weight
         self.validation_size = validation_size
         self.patience = patience
@@ -74,6 +80,9 @@ class EarlyStoppingLGBM(ClassifierMixin, BaseEstimator):
             reg_alpha=self.reg_alpha,
             reg_lambda=self.reg_lambda,
             min_split_gain=self.min_split_gain,
+            min_child_samples=self.min_child_samples,
+            subsample=self.subsample,
+            subsample_freq=self.subsample_freq,
             class_weight=self.class_weight,
             metric="auc",
             random_state=self.seed,

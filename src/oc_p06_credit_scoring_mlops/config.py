@@ -25,6 +25,11 @@ def processed_dir() -> Path:
     return data_dir() / "processed"
 
 
+def tuning_dir() -> Path:
+    """Return the folder holding the Optuna study files."""
+    return data_dir() / "tuning"
+
+
 def tracking_uri() -> str:
     """Return the MLflow tracking URI, from MLFLOW_TRACKING_URI or the local default."""
     return os.environ.get("MLFLOW_TRACKING_URI") or DEFAULT_TRACKING_URI

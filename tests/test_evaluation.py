@@ -254,3 +254,34 @@ def test_top_features_reject_a_bad_count_and_an_unknown_feature():
         select_top_features(X, ranking, 0)
     with pytest.raises(ValueError, match="zzz"):
         select_top_features(X, ranking, 2)
+
+
+def test_after_fold_gets_the_partial_predictions():
+    X, y = development_rows(make_train())
+    seen = []
+
+    def after_fold(done, proba, folds):
+        seen.append((done, int((folds >= 0).sum()), int((~np.isnan(proba)).sum())))
+
+    cross_validate_oof(DummyClassifier(strategy="prior"), X, y, after_fold=after_fold)
+    assert [item[0] for item in seen] == [1, 2, 3, 4, 5]
+    assert all(scored == predicted for _, scored, predicted in seen)
+    assert seen[0][1] < seen[-1][1] == len(y)
+
+
+def test_after_fold_can_stop_the_run():
+    X, y = development_rows(make_train())
+
+    def after_fold(done, proba, folds):
+        if done == 2:
+            raise RuntimeError("stop")
+
+    with pytest.raises(RuntimeError):
+        cross_validate_oof(Spy(), X, y, after_fold=after_fold)
+
+
+def test_the_fold_seed_changes_the_folds():
+    X, y = development_rows(make_train())
+    one = cross_validate_oof(DummyClassifier(), X, y, seed=1).folds
+    two = cross_validate_oof(DummyClassifier(), X, y, seed=2).folds
+    assert (one != two).any()

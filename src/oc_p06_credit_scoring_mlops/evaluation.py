@@ -92,6 +92,7 @@ def cross_validate_oof(
     collect: Callable[[BaseEstimator], dict[str, float]] | None = None,
     on_fold: Callable[[int, int, float, float], None] | None = None,
     importance: Callable[[BaseEstimator], pd.Series] | None = None,
+    after_fold: Callable[[int, np.ndarray, np.ndarray], None] | None = None,
 ) -> OofResult:
     """Fit a fresh clone per stratified fold and return the out-of-fold probabilities.
 
@@ -99,6 +100,9 @@ def cross_validate_oof(
     importance reads one value per feature from each fitted model, such as the gain.
     on_fold is called after each fold with its number, the number of folds, the fit time in
     seconds and the validation AUC.
+    after_fold is called after on_fold with the number of folds done, the probabilities and the
+    fold of each row. Rows of folds not yet scored hold NaN and -1. An exception it raises stops
+    the run, which lets a caller prune a search.
     """
     if len(X) != len(y):
         raise ValueError("X and y must have the same length")
@@ -125,6 +129,8 @@ def cross_validate_oof(
             importances.append(importance(model))
         if on_fold:
             on_fold(number + 1, n_splits, seconds[-1], validation_auc[-1])
+        if after_fold:
+            after_fold(number + 1, proba, folds)
     return OofResult(proba, folds, seconds, train_auc, validation_auc, extras, importances)
 
 

@@ -138,3 +138,17 @@ def test_catboost_gives_a_missing_category_its_own_value():
     prepared = model._prepare(unseen)
     assert prepared["KIND"].tolist() == ["missing", "a", "b", "missing", "c"]
     assert model.predict_proba(unseen).shape == (5, 2)
+
+
+def test_bagging_and_leaf_size_reach_the_booster_and_default_to_lightgbm_values():
+    X, y = make_data()
+    defaults = EarlyStoppingLGBM(**SMALL).fit(X, y).model_.get_params()
+    assert (defaults["min_child_samples"], defaults["subsample"]) == (20, 1.0)
+    assert defaults["subsample_freq"] == 0
+    model = EarlyStoppingLGBM(**SMALL, min_child_samples=50, subsample=0.7, subsample_freq=1)
+    params = model.fit(X, y).model_.get_params()
+    assert (params["min_child_samples"], params["subsample"], params["subsample_freq"]) == (
+        50,
+        0.7,
+        1,
+    )
