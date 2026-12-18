@@ -43,9 +43,9 @@ export MLFLOW_TRACKING_URI=http://127.0.0.1:5001
 ```
 
 All runs go to one experiment, `credit-scoring`. A `stage` tag separates the steps: `reference`,
-`baseline`, `features`, `selection`, `comparison` and `tuning`. The training script sets
+`baseline`, `features`, `selection`, `comparison`, `tuning` and `final`. The training script sets
 `reference`, `baseline` and `comparison` by default and takes any other value from `--stage`. The
-tuning script sets `tuning`.
+tuning script sets `tuning` and the final script sets `final`.
 
 ## Training and tuning
 
@@ -101,9 +101,24 @@ uv run python -m oc_p06_credit_scoring_mlops.tuning --n-trials 60 --timeout 6000
 The study is stored in a SQLite file, so a rerun of the same command resumes it. `--n-trials` is
 the total, and the rerun only runs the missing trials. A study does not resume at another commit.
 
-Both scripts accept `--sample N`, which runs on a stratified sample and adds `-sample` to the run
-names, and `--dry-run`, which prints the plan without reading data or logging. Run a script with
-`--help` to see all options. To follow a long run, send the output to a log file and read it:
+Fit the final model on all development rows with the adopted parameters, score the holdout set
+and register the model. The script reads the parameters from the `adopted_params` tag of the
+tuning run. Check the plan first with a dry run, which logs nothing, then run it:
+
+```bash
+uv run python -m oc_p06_credit_scoring_mlops.final --dry-run
+uv run python -m oc_p06_credit_scoring_mlops.final
+```
+
+The holdout set is scored once. A guard refuses a second score for the same configuration and
+prints the commit of the earlier run. The `--force-holdout` flag overrides it. The guard reads the
+run records in MLflow, so never delete the final run and never purge the database. With
+`--sample N`, the script skips the holdout and the registration.
+
+The training and tuning scripts accept `--sample N`, which runs on a stratified sample and adds
+`-sample` to the run names. All three accept `--dry-run`, which prints the plan without reading
+data or logging. Run a script with `--help` to see all options. To follow a long run, send the
+output to a log file and read it:
 
 ```bash
 nohup uv run python -m oc_p06_credit_scoring_mlops.tuning > logs/tuning.log 2>&1 &
@@ -113,7 +128,8 @@ tail -f logs/tuning.log
 ### Clean-tree rule
 
 Every run records the git commit and a `git_dirty` flag as tags. Commit before any run on the full
-data. The training script only warns on a dirty tree, and the tuning script refuses to start. The
+data. The training script only warns on a dirty tree, and the tuning and final scripts refuse to
+start. The
 notebooks stop when a run they read was not made from a clean tree, so such a run never feeds a
 decision.
 
@@ -152,7 +168,9 @@ uv run jupyter nbconvert --to notebook --execute --inplace notebooks/01_eda.ipyn
 │   ├── tracking.py                     MLflow logging of one model
 │   ├── comparison.py                   helpers for the comparison notebook
 │   ├── train.py                        training script
-│   └── tuning.py                       Optuna search
+│   ├── tuning.py                       Optuna search
+│   ├── final.py                        final model, holdout score, registration
+│   └── scoring_model.py                serving wrapper that returns probability and decision
 ├── tests/                              one test file per module
 ├── pyproject.toml, uv.lock             dependencies
 ├── .pre-commit-config.yaml, .gitattributes
@@ -177,9 +195,32 @@ uv run jupyter nbconvert --to notebook --execute --inplace notebooks/01_eda.ipyn
 
 ## Results
 
-TODO: tuning result and cost on the holdout set.
+### Tuning
 
-TODO: model registry. Register `credit-scoring` and promote it with the alias `champion`.
+The search ran 55 trials, 27 complete and 28 pruned. The timeout stopped it before the 60 planned.
+Trial 32 was adopted. On the confirmation folds, a second split of the development rows with seed
+43, it lowered the cost by 0.0031 (standard error 0.0013) and raised the AUC by 0.0014 (standard
+error 0.00044) against the reference parameters. The AUC gap, the train AUC minus the validation
+AUC, does not improve on these folds: 0.112 for trial 32 against 0.113 for the reference. The lower
+gap seen during the search, 0.096 against 0.109, comes from the selection folds, the ones that
+ranked the trials. Trial 32 was picked there, so that reduction does not hold on independent folds.
+
+### Final model
+
+The final LightGBM was fitted on all development rows with the parameters of trial 32. The
+decision threshold is 0.086. It was chosen on the out-of-fold predictions of a refit on the five
+folds. The cross-fitted cost of that refit is 0.480 and the holdout cost is 0.475. The refit uses
+the folds that selected trial 32, so its cost is the less reliable of the two cross-validated
+figures. The confirmation folds give 0.483. On the holdout set, the AUC is 0.794, the accuracy 75%,
+the recall 69% and the precision 20%. In business terms, the model catches about seven defaulting
+clients in ten, and about one refused client in five is a real default. This is the price of
+counting a false negative 10 times a false positive.
+
+The model is registered as `credit-scoring`, version 1, with the alias `champion`. The registered
+model returns the probability of default and the decision, 1 meaning refuse, with the threshold
+built in. The threshold is also a tag on the version.
+
+### To come
 
 TODO: SHAP explanations, global and for one client.
 
