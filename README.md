@@ -2,19 +2,24 @@
 
 Credit scoring model with a business-cost decision threshold, tracked and registered with MLflow.
 
-## Context
+## Goal
 
-This project is part of the OpenClassrooms AI Engineer training program.
+Prêt à dépenser, a fictional consumer credit company, wants a model that predicts the probability
+that a client defaults on a loan. The model is trained on the Home Credit Default Risk dataset.
 
-Prêt à dépenser, a fictional consumer credit company, wants a scoring model that predicts the
-probability that a client defaults on a loan. The model is trained on the Home Credit Default Risk
-dataset. The project covers the experiment tracking, the model registry and a local serving test
-with MLflow.
+Errors are not equal. The business cost counts a defaulting client we accept (false negative) as 10
+times a good client we refuse (false positive). The decision threshold is the one that minimizes
+this cost on out-of-fold predictions. AUC and accuracy are logged next to the cost.
 
-## Quick start
+The project is part of the OpenClassrooms AI Engineer training program. It covers experiment
+tracking, the MLflow UI, the model registry and a local serving test. It has no API, no database
+and no deployment.
+
+## Setup
 
 Download the Home Credit Default Risk files and unzip them into `data/raw/`. The folder is
 git-ignored. To store the data elsewhere, set `DATA_DIR` to a folder that contains `raw/`.
+Processed files are written to `processed/` in the same root.
 
 Install the dependencies:
 
@@ -22,7 +27,9 @@ Install the dependencies:
 uv sync
 ```
 
-Start the MLflow server. Port 5000 is taken by AirPlay on macOS, so the server uses 5001:
+## MLflow server
+
+Port 5000 is taken by AirPlay on macOS, so the server uses 5001:
 
 ```bash
 uv run mlflow server --backend-store-uri sqlite:///mlflow.db --host 127.0.0.1 --port 5001
@@ -35,45 +42,148 @@ The UI is at http://127.0.0.1:5001. Notebooks and scripts read the tracking URI 
 export MLFLOW_TRACKING_URI=http://127.0.0.1:5001
 ```
 
-Run the notebooks in order. To run the exploratory data analysis from the command line:
+All runs go to one experiment, `credit-scoring`. A `stage` tag separates the steps: `reference`,
+`baseline`, `features`, `selection`, `comparison` and `tuning`. The training script sets
+`reference`, `baseline` and `comparison` by default and takes any other value from `--stage`. The
+tuning script sets `tuning`.
+
+## Training and tuning
+
+Notebooks 01 and 02 build the version 1 (v1) feature tables. The version 2 (v2) tables are built
+from them with `build_v2`, which needs the cached v1 tables. It has no command-line entry point:
 
 ```bash
-uv run jupyter nbconvert --to notebook --execute --inplace notebooks/01_eda.ipynb
+uv run python -c "from oc_p06_credit_scoring_mlops.build_v2 import build_v2; build_v2()"
 ```
 
-To build the features, run the second notebook. It needs about 6 GB of free memory and writes the
-train and test tables to `data/processed/`:
-
-```bash
-uv run jupyter nbconvert --to notebook --execute --inplace notebooks/02_feature_engineering.ipynb
-```
-
-To train the two references and the four first models, run the training script with the MLflow
-server up. It logs six runs to the `credit-scoring` experiment, takes about 27 minutes and peaks
-at about 4 GB of memory:
+Run the steps in this order. The first command logs the two references and the four first models
+(six runs, about 27 minutes, about 4 GB of memory at peak):
 
 ```bash
 uv run python -m oc_p06_credit_scoring_mlops.train references baselines
 ```
 
-To follow a run in the background, send the output to a log file and read it:
+Train LightGBM and the logistic regression on all features of v1 and v2, with the stage `features`.
+These full runs come first, because `--top-n` reads its ranking from the latest clean full
+LightGBM run of the feature set, whatever its stage:
 
 ```bash
-nohup uv run python -m oc_p06_credit_scoring_mlops.train references baselines > /tmp/train.log 2>&1 &
-tail -f /tmp/train.log
+uv run python -m oc_p06_credit_scoring_mlops.train lightgbm --features v1 --stage features
+uv run python -m oc_p06_credit_scoring_mlops.train lightgbm --features v2 --stage features
+uv run python -m oc_p06_credit_scoring_mlops.train logreg-C0.1 --features v2 --stage features
 ```
 
-Each run records the git commit and a `git_dirty` flag as tags. The script warns when the working
-tree has uncommitted files and still runs. To test the pipeline first, add `--sample 50000`, which
-runs in about 5 minutes and adds `-sample` to the run names. Add `--dry-run` to print the plan
-without reading data or logging. Run the script without arguments to see all options.
-
-The third notebook trains nothing. It reads the runs from MLflow, builds the results table and
-plots the cost against the threshold. Run the training script first, then run the notebook:
+Train LightGBM on the top N features, with the stage `selection`: 50, 100, 150, 200 and 300 for v2,
+100 and 200 for v1:
 
 ```bash
-uv run jupyter nbconvert --to notebook --execute --inplace notebooks/03_baselines.ipynb
+for n in 50 100 150 200 300; do
+  uv run python -m oc_p06_credit_scoring_mlops.train lightgbm --features v2 --top-n $n --stage selection
+done
+for n in 100 200; do
+  uv run python -m oc_p06_credit_scoring_mlops.train lightgbm --features v1 --top-n $n --stage selection
+done
 ```
+
+Train the six models of the comparison on the top 200 of v2:
+
+```bash
+uv run python -m oc_p06_credit_scoring_mlops.train comparison --features v2 --top-n 200 --stage comparison
+```
+
+Search the LightGBM parameters with Optuna on the top 200 of v2. Each trial is a nested run without
+a model artifact. These are the values used, which are also the defaults.
+
+```bash
+uv run python -m oc_p06_credit_scoring_mlops.tuning --n-trials 60 --timeout 6000
+```
+
+The study is stored in a SQLite file, so a rerun of the same command resumes it. `--n-trials` is
+the total, and the rerun only runs the missing trials. A study does not resume at another commit.
+
+Both scripts accept `--sample N`, which runs on a stratified sample and adds `-sample` to the run
+names, and `--dry-run`, which prints the plan without reading data or logging. Run a script with
+`--help` to see all options. To follow a long run, send the output to a log file and read it:
+
+```bash
+nohup uv run python -m oc_p06_credit_scoring_mlops.tuning > logs/tuning.log 2>&1 &
+tail -f logs/tuning.log
+```
+
+### Clean-tree rule
+
+Every run records the git commit and a `git_dirty` flag as tags. Commit before any run on the full
+data. The training script only warns on a dirty tree, and the tuning script refuses to start. The
+notebooks stop when a run they read was not made from a clean tree, so such a run never feeds a
+decision.
+
+## Notebooks
+
+Run the notebooks in order. Notebooks 03 and 04 train nothing: they read the runs from MLflow, so
+run the scripts first. To run one from the command line:
+
+```bash
+uv run jupyter nbconvert --to notebook --execute --inplace notebooks/01_eda.ipynb
+```
+
+1. `01_eda.ipynb`: exploratory analysis of the application table and the six secondary tables.
+2. `02_feature_engineering.ipynb`: builds the v1 features. It needs about 6 GB of free memory.
+3. `03_baselines.ipynb`: compares two references and four first models, and plots the cost against
+   the threshold.
+4. `04_features_and_models.ipynb`: compares v2 with v1, selects the top features and compares six
+   models.
+
+## Project layout
+
+```text
+.
+├── notebooks/                          the four notebooks above
+├── src/oc_p06_credit_scoring_mlops/
+│   ├── config.py                       paths, seed, tracking URI
+│   ├── data.py                         memory-conscious reading of the raw tables
+│   ├── features.py, build.py           v1 features and their Parquet cache
+│   ├── features_v2.py, build_v2.py     v2 features and their Parquet cache
+│   ├── split.py                        fixed stratified holdout split
+│   ├── preprocessing.py                pipeline fitted inside each fold
+│   ├── models.py                       boosted classifiers with early stopping
+│   ├── baselines.py                    dummy and business-rule references
+│   ├── cost.py, threshold.py           business cost and threshold search
+│   ├── evaluation.py                   cross-validation with out-of-fold predictions
+│   ├── tracking.py                     MLflow logging of one model
+│   ├── comparison.py                   helpers for the comparison notebook
+│   ├── train.py                        training script
+│   └── tuning.py                       Optuna search
+├── tests/                              one test file per module
+├── pyproject.toml, uv.lock             dependencies
+├── .pre-commit-config.yaml, .gitattributes
+└── README.md
+```
+
+## Main decisions
+
+- Feature set: v2. It lowers the cost of LightGBM and of the logistic regression, at the price of
+  about 2 GB more peak memory (notebook 04).
+- Feature selection: the top 200 features of v2 by LightGBM gain. They cannot be told apart from
+  all 588 on cost and AUC, with a third of the columns and about a third of the fit time
+  (notebook 04).
+- Model: LightGBM. CatBoost and XGBoost tie with it on cost, and CatBoost takes about eight times
+  longer, which would cut the number of tuning trials (notebook 04).
+- No class weights. They move the best threshold from about 0.08 to about 0.5 and do not lower the
+  cost (notebook 03).
+- Threshold tuned on the business cost, on out-of-fold predictions. The default of 0.5 costs nearly
+  as much as accepting everyone (notebook 03).
+- Everything fitted on data lives in a pipeline fitted within each fold. One constant fixes every
+  random seed. The holdout set is used once, on the final model.
+
+## Results
+
+TODO: tuning result and cost on the holdout set.
+
+TODO: model registry. Register `credit-scoring` and promote it with the alias `champion`.
+
+TODO: SHAP explanations, global and for one client.
+
+TODO: local serving test of the registered model.
 
 ## Development setup
 
