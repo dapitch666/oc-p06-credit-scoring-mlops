@@ -1,4 +1,4 @@
-"""Version 2 features, adapted from the 7th place solution: rates, debts, windows and trends."""
+"""Version 2 features (rates, debts, windows, trends) adapted from https://www.kaggle.com/code/jsaguiar/lightgbm-7th-place-solution/script."""
 
 import numpy as np
 import pandas as pd

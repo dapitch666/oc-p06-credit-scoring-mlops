@@ -184,7 +184,7 @@ def run_model(
 def latest_runs(
     stages: Sequence[str], data_scope: str = "full", uri: str | None = None
 ) -> pd.DataFrame:
-    """Return the latest finished run of each name for the given stages, indexed by run name."""
+    """Return the latest finished run of each name for the given stages, all from a clean tree."""
     mlflow.set_tracking_uri(uri or tracking_uri())
     experiment = mlflow.get_experiment_by_name(EXPERIMENT)
     if experiment is None:
@@ -197,7 +197,12 @@ def latest_runs(
     if runs.empty:
         raise ValueError(f"no finished {data_scope} run in {EXPERIMENT!r}")
     runs = runs[runs["tags.stage"].isin(list(stages))]
-    return runs.drop_duplicates("tags.mlflow.runName").set_index("tags.mlflow.runName")
+    runs = runs.drop_duplicates("tags.mlflow.runName").set_index("tags.mlflow.runName")
+    flag = runs["tags.git_dirty"] if "tags.git_dirty" in runs else pd.Series(index=runs.index)
+    dirty = sorted(runs.index[flag.ne("false")])
+    if dirty:
+        raise ValueError(f"latest runs not made from a clean git tree: {dirty}")
+    return runs
 
 
 def latest_clean_run_id(name: str, data_scope: str = "full", uri: str | None = None) -> str:

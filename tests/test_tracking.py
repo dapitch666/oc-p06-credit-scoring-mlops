@@ -149,9 +149,9 @@ def test_run_model_checks_the_tags_before_opening_a_run(uri):
     assert mlflow.MlflowClient(uri).get_experiment_by_name(EXPERIMENT) is None
 
 
-def run_demo(uri, name="demo", stage="x", digest_source=None, X=None, y=None):
+def run_demo(uri, name="demo", stage="x", digest_source=None, X=None, y=None, dirty="false"):
     X, y = small_data() if X is None else (X, y)
-    tags = {**TAGS, "stage": stage, "data_scope": "full"}
+    tags = {**TAGS, "stage": stage, "data_scope": "full", "git_dirty": dirty}
     dataset = development_dataset(X, y, digest_source) if digest_source else None
     return run_model(
         name, "d", tags, DummyClassifier(strategy="prior"), X, y, dataset=dataset, uri=uri
@@ -182,6 +182,32 @@ def test_latest_runs_errors(uri):
     run_demo(uri)
     with pytest.raises(ValueError, match="no finished sample run"):
         latest_runs(["x"], data_scope="sample", uri=uri)
+
+
+def test_latest_runs_rejects_a_dirty_run(uri):
+    run_demo(uri, "a", "baseline")
+    run_demo(uri, "b", "baseline", dirty="true")
+    run_demo(uri, "c", "tuning", dirty="true")
+    with pytest.raises(ValueError, match=r"clean git tree.*\['b'\]"):
+        latest_runs(["baseline"], uri=uri)
+    run_demo(uri, "b", "baseline")
+    assert sorted(latest_runs(["baseline"], uri=uri).index) == ["a", "b"]
+
+
+def test_latest_runs_rejects_a_run_without_the_tag(uri):
+    log_run(
+        "old",
+        "d",
+        {**TAGS, "stage": "baseline", "data_scope": "full"},
+        {},
+        METRICS,
+        pd.Series([0, 1]),
+        np.array([0.1, 0.9]),
+        1,
+        uri,
+    )
+    with pytest.raises(ValueError, match="clean git tree"):
+        latest_runs(["baseline"], uri=uri)
 
 
 def test_assert_same_dataset(uri, tmp_path):
